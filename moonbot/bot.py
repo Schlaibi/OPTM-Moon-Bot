@@ -13,6 +13,7 @@ from discord.ext import tasks
 
 from . import logic as L
 from .clients import EsiClient, SeatClient, SeatDb
+from .event_bot import EventManager, build_event_commands
 from .messages import build_pop
 from .store import Store
 
@@ -74,6 +75,8 @@ class MoonBot(discord.Client):
         self.prices_at: datetime | None = None
         self.last_structures: list[L.StructureInfo] = []  # for alert checks between refreshes
         self.tree.add_command(build_commands(self))
+        self.event = EventManager(self, None, self.store, CORP_ID)
+        self.tree.add_command(build_event_commands(self.event))
 
     async def setup_hook(self):
         self.http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60))
@@ -82,6 +85,7 @@ class MoonBot(discord.Client):
         self.seatdb = SeatDb(SEAT_DB_HOST, SEAT_DB_PORT, SEAT_DB_NAME, SEAT_DB_USER,
                              SEAT_DB_PASSWORD) if SEAT_DB_HOST else None
         log.info("Notification source: %s", f"SeAT DB @ {SEAT_DB_HOST}" if self.seatdb else "SeAT API")
+        self.event.seatdb = self.seatdb
         if GUILD_ID:
             guild = discord.Object(id=GUILD_ID)
             self.tree.copy_global_to(guild=guild)
@@ -92,6 +96,7 @@ class MoonBot(discord.Client):
         self.status_loop.change_interval(minutes=STATUS_INTERVAL_MIN)
         self.notif_loop.start()
         self.status_loop.start()
+        self.event_loop.start()
 
     async def close(self):
         if self.http_session:
@@ -453,8 +458,17 @@ class MoonBot(discord.Client):
         except Exception:
             log.exception("Status loop failed")
 
+    @tasks.loop(minutes=60)
+    async def event_loop(self):
+        try:
+            async with self.lock:
+                await self.event.tick(datetime.now(timezone.utc))
+        except Exception:
+            log.exception("Event loop failed")
+
     @notif_loop.before_loop
     @status_loop.before_loop
+    @event_loop.before_loop
     async def _wait_ready(self):
         await self.wait_until_ready()
 

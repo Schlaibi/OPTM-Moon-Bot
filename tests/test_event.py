@@ -156,3 +156,51 @@ def test_draw_embed_shows_undrawn_prizes():
     from moonbot.event_messages import build_draw
     d = build_draw("jingle", [("Big", "Alice"), ("Small", None)])["description"]
     assert "Alice" in d and "not drawn" in d and "jingle" in d
+
+
+class FakeDb:
+    async def event_players(self):
+        return [prow(1, 10, 10, CORP, "M")]
+
+    async def event_mining(self, ids, w):
+        return [dict(character_id=10, date=date(2026, 12, 2), group_id=450, category_id=25)]
+
+    async def event_pve(self, ids, w):
+        raise RuntimeError("db down")
+
+    async def event_pvp(self, ids, w):
+        return {"attackers": [], "victims": []}
+
+    async def event_industry(self, ids, w):
+        return []
+
+
+def test_compute_marks_failed_category_stale():
+    from moonbot.event_bot import EventManager
+    from moonbot.store import Store
+    m = EventManager(bot=None, seatdb=FakeDb(), store=Store(":memory:"), corp_id=CORP)
+    standings, stale, players = asyncio.run(m.compute())
+    assert standings["mining"][0].points == 1 and stale == {"pve"} and players.names == {1: "M"}
+    assert "pve" not in standings
+
+
+def test_window_from_settings():
+    from moonbot.event_bot import EventManager
+    from moonbot.store import Store
+    store = Store(":memory:")
+    m = EventManager(bot=None, seatdb=None, store=store, corp_id=CORP)
+    assert m.window() == DEFAULT_WINDOW
+    store.set("event_start", "2026-11-01T00:00:00+00:00")
+    assert m.window().start == datetime(2026, 11, 1, tzinfo=UTC)
+
+
+def test_refresh_after_window_end_freezes_and_keeps_failed_category():
+    from moonbot.event_bot import EventManager
+    from moonbot.store import Store
+    store = Store(":memory:")
+    store.save_standings("pve", [Standing(1, "M", 3, 0, 1, False)])
+    m = EventManager(bot=None, seatdb=FakeDb(), store=store, corp_id=CORP)
+    asyncio.run(m.refresh(datetime(2026, 12, 24, 12, tzinfo=UTC)))
+    assert store.standings_frozen()
+    assert store.standings("pve")[0].points == 3 and store.standings("mining")[0].points == 1
+    asyncio.run(m.refresh(datetime(2026, 12, 25, 12, tzinfo=UTC)))  # no-op once frozen
