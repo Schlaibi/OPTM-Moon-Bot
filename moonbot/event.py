@@ -60,3 +60,38 @@ def should_refresh(last: datetime | None, now: datetime) -> bool:
         return True
     today_1130 = now.replace(hour=11, minute=30, second=0, microsecond=0)
     return last < today_1130 <= now
+
+
+NEWBRO_SP = 20_000_000
+
+
+@dataclass
+class Players:
+    char_to_player: dict[int, int]  # character id -> SeAT user id
+    names: dict[int, str]           # SeAT user id -> main's name
+    registered_ids: set[int]        # every character registered in SeAT (any corp)
+    newbros: set[int]               # players whose characters are all under 20M SP
+
+
+def build_players(rows: list[dict], corp_id: int) -> Players:
+    """Rows: user_id, character_id, main_character_id, corporation_id, name, total_sp.
+    A player (SeAT account) counts only if its main is in `corp_id`."""
+    registered = {int(r["character_id"]) for r in rows}
+    by_user: dict[int, list[dict]] = {}
+    for r in rows:
+        by_user.setdefault(int(r["user_id"]), []).append(r)
+    c2p: dict[int, int] = {}
+    names: dict[int, str] = {}
+    newbros: set[int] = set()
+    for uid, chars in by_user.items():
+        main = next((c for c in chars if c["main_character_id"] is not None
+                     and int(c["character_id"]) == int(c["main_character_id"])), None)
+        if main is None or main["corporation_id"] is None or int(main["corporation_id"]) != corp_id:
+            continue
+        for c in chars:
+            c2p[int(c["character_id"])] = uid
+        if main["name"]:
+            names[uid] = main["name"]
+        if all(c["total_sp"] is not None and int(c["total_sp"]) < NEWBRO_SP for c in chars):
+            newbros.add(uid)
+    return Players(c2p, names, registered, newbros)
