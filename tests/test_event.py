@@ -134,3 +134,25 @@ def test_utc_makes_db_datetimes_comparable():
     from moonbot.clients import _utc
     assert DEFAULT_WINDOW.contains(_utc(datetime(2026, 12, 2, 5)))
     assert _utc(date(2026, 12, 2)) == date(2026, 12, 2)
+
+
+def test_category_embed_cutoff_medals_and_halves():
+    from moonbot.event import CATEGORIES
+    from moonbot.event_messages import build_category
+    rows = [Standing(i, f"P{i}", 20 - i + 0.5, 0, i, i == 2) for i in range(1, 13)]
+    d = build_category(CATEGORIES[3], rows, None, stale=False)["description"]
+    assert d.startswith("🥇 P1") and "P2 🌱" in d and "19½" in d and "4. P4" in d
+    assert d.index("raffle cut-off") > d.index("P10") and d.index("raffle cut-off") < d.index("P11")
+
+
+def test_category_embed_empty_and_stale():
+    from moonbot.event import CATEGORIES
+    from moonbot.event_messages import build_category
+    e = build_category(CATEGORIES[0], [], None, stale=True)
+    assert e["description"] == "No activity yet" and "SeAT query failed" in e["footer"]["text"]
+
+
+def test_draw_embed_shows_undrawn_prizes():
+    from moonbot.event_messages import build_draw
+    d = build_draw("jingle", [("Big", "Alice"), ("Small", None)])["description"]
+    assert "Alice" in d and "not drawn" in d and "jingle" in d
