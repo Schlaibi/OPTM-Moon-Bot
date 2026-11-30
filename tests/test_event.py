@@ -128,3 +128,9 @@ def test_draw_reproducible_one_prize_per_player_runs_out():
     a = draw(tickets, ["Big", "Mid", "Small"], "jingle", names)
     assert a == draw(list(reversed(tickets)), ["Big", "Mid", "Small"], "jingle", names)
     assert sorted(p for _, p in a[:2]) == [1, 2] and a[2] == ("Small", None)
+
+
+def test_utc_makes_db_datetimes_comparable():
+    from moonbot.clients import _utc
+    assert DEFAULT_WINDOW.contains(_utc(datetime(2026, 12, 2, 5)))
+    assert _utc(date(2026, 12, 2)) == date(2026, 12, 2)

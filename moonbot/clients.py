@@ -13,6 +13,21 @@ from .logic import MOON_EVENT_TYPES, Extraction, parse_ts
 def _norm(ts: str) -> str:
     return parse_ts(ts).isoformat()
 
+
+def _utc(v):
+    """PyMySQL returns naive datetimes; SeAT stores UTC."""
+    if isinstance(v, datetime) and v.tzinfo is None:
+        return v.replace(tzinfo=timezone.utc)
+    return v
+
+
+def _ph(n: int) -> str:
+    return ",".join(["%s"] * n)
+
+
+def _sqlts(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
 log = logging.getLogger(__name__)
 
 USER_AGENT = "MoonBot/1.0"
@@ -170,6 +185,67 @@ class SeatDb:
             log.info("universe_structures not readable (%s)", e)
             return {}
         return {int(r["structure_id"]): r for r in rows}
+
+    # ------------------------------------------------------------ Christmas event
+
+    async def _rows(self, sql: str, args: list) -> list[dict]:
+        rows = await asyncio.to_thread(self._select, sql, args)
+        return [{k: _utc(v) for k, v in r.items()} for r in rows]
+
+    async def event_players(self) -> list[dict]:
+        """One row per SeAT-registered character with its account, main, corp and SP."""
+        return await self._rows(
+            "SELECT rt.user_id, rt.character_id, u.main_character_id, a.corporation_id, "
+            "ci.name, s.total_sp FROM refresh_tokens rt JOIN users u ON u.id = rt.user_id "
+            "LEFT JOIN character_affiliations a ON a.character_id = rt.character_id "
+            "LEFT JOIN character_infos ci ON ci.character_id = rt.character_id "
+            "LEFT JOIN character_info_skills s ON s.character_id = rt.character_id "
+            "WHERE rt.deleted_at IS NULL", [])
+
+    async def event_mining(self, char_ids, window) -> list[dict]:
+        if not char_ids:
+            return []
+        return await self._rows(
+            "SELECT m.character_id, m.date, t.groupID AS group_id, g.categoryID AS category_id "
+            "FROM character_minings m JOIN invTypes t ON t.typeID = m.type_id "
+            "JOIN invGroups g ON g.groupID = t.groupID "
+            f"WHERE m.character_id IN ({_ph(len(char_ids))}) AND m.date BETWEEN %s AND %s",
+            [*char_ids, window.start.date().isoformat(), window.end.date().isoformat()])
+
+    async def event_pve(self, char_ids, window) -> list[dict]:
+        if not char_ids:
+            return []
+        from .event import PVE_REF_TYPES
+        return await self._rows(
+            "SELECT character_id, date, ref_type, reason FROM character_wallet_journals "
+            f"WHERE character_id IN ({_ph(len(char_ids))}) AND ref_type IN ({_ph(len(PVE_REF_TYPES))}) "
+            "AND date >= %s AND date < %s",
+            [*char_ids, *PVE_REF_TYPES, _sqlts(window.start), _sqlts(window.end)])
+
+    async def event_pvp(self, char_ids, window) -> dict:
+        if not char_ids:
+            return {"attackers": [], "victims": []}
+        attackers = await self._rows(
+            "SELECT a.killmail_id, a.character_id, a.final_blow, d.killmail_time "
+            "FROM killmail_attackers a JOIN killmail_details d ON d.killmail_id = a.killmail_id "
+            f"WHERE a.character_id IN ({_ph(len(char_ids))}) "
+            "AND d.killmail_time >= %s AND d.killmail_time < %s",
+            [*char_ids, _sqlts(window.start), _sqlts(window.end)])
+        kms = sorted({int(a["killmail_id"]) for a in attackers})
+        victims = await self._rows(
+            "SELECT killmail_id, character_id, corporation_id FROM killmail_victims "
+            f"WHERE killmail_id IN ({_ph(len(kms))})", kms) if kms else []
+        return {"attackers": attackers, "victims": victims}
+
+    async def event_industry(self, char_ids, window) -> list[dict]:
+        if not char_ids:
+            return []
+        part = ("SELECT job_id, installer_id, status, end_date, duration FROM {t} "
+                f"WHERE installer_id IN ({_ph(len(char_ids))}) AND status IN ('ready', 'delivered') "
+                "AND end_date >= %s AND end_date < %s")
+        args = [*char_ids, _sqlts(window.start), _sqlts(window.end)]
+        return await self._rows(part.format(t="character_industry_jobs") + " UNION ALL "
+                                + part.format(t="corporation_industry_jobs"), args + args)
 
 
 class EsiClient:

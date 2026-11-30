@@ -5,6 +5,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 
+from .event import Standing
 from .logic import MoonEvent
 
 SCHEMA = """
@@ -31,6 +32,29 @@ CREATE TABLE IF NOT EXISTS watched (
     name TEXT NOT NULL,
     added_by TEXT,
     added_at TEXT
+);
+CREATE TABLE IF NOT EXISTS event_messages (
+    key TEXT PRIMARY KEY,
+    channel_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS event_standings (
+    category TEXT NOT NULL,
+    player_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    points REAL NOT NULL,
+    tiebreak REAL NOT NULL,
+    rank INTEGER NOT NULL,
+    newbro INTEGER NOT NULL,
+    frozen INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (category, player_id)
+);
+CREATE TABLE IF NOT EXISTS event_draws (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    drawn_at TEXT NOT NULL,
+    seed TEXT NOT NULL,
+    tickets TEXT NOT NULL,
+    results TEXT NOT NULL
 );
 """
 
@@ -170,3 +194,48 @@ class Store:
     def save_names(self, names: dict[int, str]) -> None:
         self.db.executemany("INSERT OR REPLACE INTO names VALUES (?, ?)", names.items())
         self.db.commit()
+
+    # Christmas event
+    def save_standings(self, category: str, rows: list[Standing], frozen: bool = False) -> None:
+        """Replace a category's standings; frozen standings are never overwritten."""
+        if self.db.execute("SELECT 1 FROM event_standings WHERE category=? AND frozen=1",
+                           (category,)).fetchone():
+            return
+        self.db.execute("DELETE FROM event_standings WHERE category=?", (category,))
+        self.db.executemany(
+            "INSERT INTO event_standings VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [(category, r.player_id, r.name, r.points, r.tiebreak, r.rank, int(r.newbro), int(frozen))
+             for r in rows])
+        self.db.commit()
+
+    def standings(self, category: str) -> list[Standing]:
+        rows = self.db.execute(
+            "SELECT player_id, name, points, tiebreak, rank, newbro FROM event_standings "
+            "WHERE category=? ORDER BY rank, name", (category,))
+        return [Standing(pid, name, pts, tb, rk, bool(nb)) for pid, name, pts, tb, rk, nb in rows]
+
+    def clear_standings(self) -> None:
+        self.db.execute("DELETE FROM event_standings WHERE frozen=0")
+        self.db.commit()
+
+    def standings_frozen(self) -> bool:
+        return self.db.execute("SELECT 1 FROM event_standings WHERE frozen=1").fetchone() is not None
+
+    def event_messages(self) -> dict[str, tuple[int, int]]:
+        rows = self.db.execute("SELECT key, channel_id, message_id FROM event_messages")
+        return {k: (c, m) for k, c, m in rows}
+
+    def set_event_message(self, key: str, channel_id: int, message_id: int) -> None:
+        self.db.execute("INSERT OR REPLACE INTO event_messages VALUES (?, ?, ?)",
+                        (key, channel_id, message_id))
+        self.db.commit()
+
+    def add_draw(self, seed: str, tickets: str, results_json: str) -> None:
+        self.db.execute("INSERT INTO event_draws(drawn_at, seed, tickets, results) VALUES (?, ?, ?, ?)",
+                        (datetime.now(timezone.utc).isoformat(), seed, tickets, results_json))
+        self.db.commit()
+
+    def last_draw(self) -> dict | None:
+        row = self.db.execute("SELECT drawn_at, seed, tickets, results FROM event_draws "
+                              "ORDER BY id DESC LIMIT 1").fetchone()
+        return dict(zip(("drawn_at", "seed", "tickets", "results"), row)) if row else None

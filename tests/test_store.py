@@ -62,3 +62,25 @@ def test_watch_list_and_structures_seen():
     e2 = ev(minute=2); e2.structure_name = "New name"
     s.add_event(e1, True); s.add_event(e2, True)
     assert s.structures_seen()[42].structure_name == "New name"
+
+
+def test_standings_replace_and_freeze():
+    from moonbot.event import Standing
+    s = Store(":memory:")
+    s.save_standings("pve", [Standing(1, "A", 3, 0, 1, False)])
+    s.save_standings("pve", [Standing(2, "B", 5, 0, 1, True)])
+    assert [x.player_id for x in s.standings("pve")] == [2] and not s.standings_frozen()
+    assert s.standings("pve")[0].newbro is True
+    s.save_standings("pve", [Standing(2, "B", 6, 0, 1, True)], frozen=True)
+    s.save_standings("pve", [Standing(3, "C", 9, 0, 1, False)])
+    assert s.standings("pve")[0].points == 6 and s.standings_frozen()
+
+
+def test_event_messages_and_draws():
+    s = Store(":memory:")
+    s.set_event_message("header", 5, 50)
+    s.set_event_message("header", 5, 51)
+    assert s.event_messages() == {"header": (5, 51)}
+    assert s.last_draw() is None
+    s.add_draw("seed", "pve · A", '[["Big", 1]]')
+    assert s.last_draw()["seed"] == "seed"
