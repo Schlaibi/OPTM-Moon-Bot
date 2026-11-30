@@ -2,7 +2,8 @@ import asyncio
 from datetime import date, datetime
 
 from moonbot.event import (DEFAULT_WINDOW, UTC, Score, Window, build_players, rank,
-                           rats_in_reason, score_mining, score_pve, should_refresh)
+                           rats_in_reason, score_industry, score_mining, score_pve,
+                           score_pvp, should_refresh)
 
 CORP = 98000001
 
@@ -75,3 +76,28 @@ def test_pve_days_and_rats_per_day():
             dict(character_id=10, date=t(5, 1), ref_type="agent_mission_reward", reason=None),
             dict(character_id=10, date=t(6, 1), ref_type="player_donation", reason=None)]
     assert score_pve(rows, players, DEFAULT_WINDOW, CORP) == [Score(1, 2, 2.0)]
+
+
+def test_pvp_once_per_killmail_and_exclusions():
+    players = build_players([prow(1, 10, 10, CORP, "M"), prow(1, 11, 10, CORP, "A"),
+                             prow(2, 20, 20, 777, "Other")], CORP)
+    t = datetime(2026, 12, 3, tzinfo=UTC)
+    data = {"attackers": [dict(killmail_id=1, character_id=10, final_blow=0, killmail_time=t),
+                          dict(killmail_id=1, character_id=11, final_blow=1, killmail_time=t),
+                          dict(killmail_id=2, character_id=10, final_blow=1, killmail_time=t),
+                          dict(killmail_id=3, character_id=10, final_blow=1, killmail_time=t),
+                          dict(killmail_id=4, character_id=10, final_blow=0, killmail_time=t)],
+            "victims": [dict(killmail_id=1, character_id=500, corporation_id=1),
+                        dict(killmail_id=2, character_id=501, corporation_id=CORP),
+                        dict(killmail_id=3, character_id=20, corporation_id=777),
+                        dict(killmail_id=4, character_id=None, corporation_id=5)]}
+    assert score_pvp(data, players, DEFAULT_WINDOW, CORP) == [Score(1, 3, 1)]
+
+
+def test_industry_dedupe_status_and_half_points():
+    players = build_players([prow(1, 10, 10, CORP, "M")], CORP)
+    t = datetime(2026, 12, 4, tzinfo=UTC)
+    job = lambda i, st, dur: dict(job_id=i, installer_id=10, status=st, end_date=t, duration=dur)  # noqa: E731
+    rows = [job(1, "delivered", 7200), job(1, "delivered", 7200), job(2, "ready", 600),
+            job(3, "cancelled", 7200), job(4, "active", 7200)]
+    assert score_industry(rows, players, DEFAULT_WINDOW, CORP) == [Score(1, 1.5, 2)]

@@ -156,3 +156,47 @@ def score_pve(data: list[dict], players: Players, window: Window, corp_id: int) 
         if r["ref_type"] == "bounty_prizes":
             rats[pid] = rats.get(pid, 0) + rats_in_reason(r["reason"])
     return [Score(pid, len(d), round(rats.get(pid, 0) / len(d), 1)) for pid, d in days.items()]
+
+
+def score_pvp(data: dict, players: Players, window: Window, corp_id: int) -> list[Score]:
+    """1 point per killmail a player is on, +1 for the final blow; once per player.
+    Kills on OPTM or on any SeAT-registered character don't count. Tiebreak: final blows."""
+    excluded = set()
+    for v in data.get("victims") or []:
+        if (v["corporation_id"] is not None and int(v["corporation_id"]) == corp_id) or \
+                (v["character_id"] is not None and int(v["character_id"]) in players.registered_ids):
+            excluded.add(int(v["killmail_id"]))
+    on_kill: dict[tuple[int, int], bool] = {}  # (player, killmail) -> final blow
+    for a in data.get("attackers") or []:
+        pid = players.char_to_player.get(int(a["character_id"] or 0))
+        km = int(a["killmail_id"])
+        if pid is None or km in excluded or not window.contains(a["killmail_time"]):
+            continue
+        on_kill[(pid, km)] = on_kill.get((pid, km), False) or bool(a["final_blow"])
+    points: dict[int, list[int]] = {}
+    for (pid, _), fb in on_kill.items():
+        p = points.setdefault(pid, [0, 0])
+        p[0] += 1 + int(fb)
+        p[1] += int(fb)
+    return [Score(pid, p[0], p[1]) for pid, p in points.items()]
+
+
+INDUSTRY_DONE = ("ready", "delivered")
+
+
+def score_industry(data: list[dict], players: Players, window: Window, corp_id: int) -> list[Score]:
+    """1 point per completed job (½ if shorter than 1 hour), credited to the installer.
+    Jobs from the character and the corp table are deduplicated. Tiebreak: job count."""
+    seen: set[int] = set()
+    points: dict[int, list[float]] = {}
+    for r in data:
+        job = int(r["job_id"])
+        pid = players.char_to_player.get(int(r["installer_id"]))
+        if job in seen or pid is None or r["status"] not in INDUSTRY_DONE \
+                or r["end_date"] is None or not window.contains(r["end_date"]):
+            continue
+        seen.add(job)
+        p = points.setdefault(pid, [0.0, 0])
+        p[0] += 0.5 if int(r["duration"] or 0) < 3600 else 1
+        p[1] += 1
+    return [Score(pid, p[0], p[1]) for pid, p in points.items()]
