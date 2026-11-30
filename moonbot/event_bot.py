@@ -33,6 +33,7 @@ class EventManager:
         self.store = store
         self.corp_id = corp_id
         self.stale: set[str] = set()
+        self.draw_lock = asyncio.Lock()
 
     # ------------------------------------------------------------ settings
 
@@ -43,6 +44,24 @@ class EventManager:
 
     def newbro_tickets(self) -> bool:
         return self.store.get(K_NEWBROS) == "1"
+
+    def set_newbros(self, enabled: bool) -> bool:
+        """Refused once frozen: the posted ticket list must stay the drawn one."""
+        if self.store.standings_frozen():
+            return False
+        self.store.set(K_NEWBROS, "1" if enabled else "0")
+        return True
+
+    def set_window(self, start: datetime, end: datetime) -> bool:
+        """A new window is a new run: all standings (frozen ones too) are dropped.
+        Refused once a raffle has been drawn."""
+        if self.store.last_draw() is not None:
+            return False
+        self.store.set(K_START, start.isoformat())
+        self.store.set(K_END, end.isoformat())
+        self.store.clear_standings()
+        self.store.set(K_LAST, None)
+        return True
 
     def last_refresh(self) -> datetime | None:
         v = self.store.get(K_LAST)
@@ -71,10 +90,12 @@ class EventManager:
                 stale.add(cat.key)
         return standings, stale, players
 
-    async def refresh(self, now: datetime) -> None:
+    async def refresh(self, now: datetime, allow_freeze: bool = True) -> None:
+        """Recompute and post. After the window has ended this freezes instead, unless
+        `allow_freeze` is False (manual refreshes, e.g. a dry run on a past window)."""
         if self.store.standings_frozen():
             return
-        if now >= self.window().end:
+        if allow_freeze and now >= self.window().end:
             await self.freeze()
             return
         standings, self.stale, players = await self.compute()
@@ -84,11 +105,15 @@ class EventManager:
         self.store.set(K_LAST, now.isoformat())
         await self.post()
 
-    async def freeze(self) -> None:
+    async def freeze(self) -> bool:
+        """Final recompute and freeze. Returns False if it was frozen already."""
+        if self.store.standings_frozen():
+            return False
         standings, self.stale, players = await self.compute()
         for cat in E.CATEGORIES:  # a failed category freezes with its last stored rows
             rows = standings.get(cat.key, self.store.standings(cat.key))
             self.store.save_standings(cat.key, rows, frozen=True)
+        self.store.set_frozen()
         self.store.set(K_PLAYERS, str(len(set(players.char_to_player.values()))))
         self.store.set(K_LAST, _now().isoformat())
         await self.post()
@@ -100,6 +125,7 @@ class EventManager:
             await ch.send(embed=discord.Embed.from_dict(build_results(
                 E.medal_winners(final), {c.key: f"{c.emoji} {c.title}" for c in E.CATEGORIES},
                 E.ticket_text(tickets, names))))
+        return True
 
     async def tick(self, now: datetime) -> None:
         """Hourly: refresh once a day after downtime, freeze once the window has ended."""
@@ -145,26 +171,27 @@ class EventManager:
 
     # ------------------------------------------------------------ raffle
 
-    async def run_draw(self, ch, prizes: list[str], seed: str) -> None:
+    async def run_draw(self, ch, prizes: list[str], seed: str, pause: float = 3) -> None:
+        """Draw, record the result, then announce it. Recording first means an error or
+        restart during the announcements can't silently allow a fresh draw."""
         final = self.all_standings()
         names = {s.player_id: s.name for rows in final.values() for s in rows}
         tickets = E.raffle_tickets(final, self.newbro_tickets())
         text = E.ticket_text(tickets, names)
         results = E.draw(tickets, prizes, seed, names)
+        named = [(prize, names.get(pid, f"Player {pid}") if pid is not None else None)
+                 for prize, pid in results]
+        self.store.add_draw(seed, text, json.dumps(named))
         await ch.send(embed=discord.Embed(
             title="🎰 Christmas Eve Raffle starts!",
             description=f"**{len(tickets)} tickets**, {len(prizes)} prizes, one prize per player.\n"
                         f"Seed: `{seed}`\n```\n{text[:3500]}\n```",
             color=0xE6B450))
-        shown: list[tuple[str, str | None]] = []
-        for prize, pid in results:
-            await asyncio.sleep(3)
-            winner = names.get(pid, f"Player {pid}") if pid is not None else None
-            shown.append((prize, winner))
+        for prize, winner in named:
+            await asyncio.sleep(pause)
             await ch.send(f"🎁 **{prize}** goes to **{winner}**! 🎉" if winner
                           else f"🎁 **{prize}**: no tickets left, not drawn.")
-        await ch.send(embed=discord.Embed.from_dict(build_draw(seed, shown)))
-        self.store.add_draw(seed, text, json.dumps(shown))
+        await ch.send(embed=discord.Embed.from_dict(build_draw(seed, named)))
 
 
 def _parse_utc(text: str) -> datetime:
@@ -189,7 +216,7 @@ def build_event_commands(m: EventManager) -> app_commands.Group:
                 if m.store.standings_frozen():
                     await m.post()
                 else:
-                    await m.refresh(_now())
+                    await m.refresh(_now(), allow_freeze=False)
         except Exception as e:
             log.exception("Event refresh failed")
             await inter.followup.send(f"Refresh failed: {e}", ephemeral=True)
@@ -212,7 +239,10 @@ def build_event_commands(m: EventManager) -> app_commands.Group:
 
     @group.command(name="newbros", description="Also give the top 3 newbros (<20M SP) per category a raffle ticket")
     async def newbros(inter: discord.Interaction, enabled: bool):
-        m.store.set(K_NEWBROS, "1" if enabled else "0")
+        if not m.set_newbros(enabled):
+            await inter.response.send_message(
+                "The standings are frozen; the raffle tickets can't change any more.", ephemeral=True)
+            return
         await inter.response.send_message(
             f"Newbro raffle tickets {'on' if enabled else 'off'}.", ephemeral=True)
 
@@ -229,25 +259,28 @@ def build_event_commands(m: EventManager) -> app_commands.Group:
         if s >= e:
             await inter.response.send_message("The start must be before the end.", ephemeral=True)
             return
-        if m.store.standings_frozen():
-            await inter.response.send_message("The standings are frozen already.", ephemeral=True)
+        async with m.bot.lock:
+            ok = m.set_window(s, e)
+        if not ok:
+            await inter.response.send_message(
+                "The raffle has been drawn already; the window can't change any more.", ephemeral=True)
             return
-        m.store.set(K_START, s.isoformat())
-        m.store.set(K_END, e.isoformat())
-        m.store.clear_standings()
         await run_refresh(inter, f"Window set to {start} → {end} (EVE).")
 
     @group.command(name="freeze", description="Final recompute, freeze the standings, post medals and tickets")
     async def freeze(inter: discord.Interaction):
         if await no_db(inter):
             return
-        if m.store.standings_frozen():
-            await inter.response.send_message("Already frozen.", ephemeral=True)
-            return
         await inter.response.defer(ephemeral=True, thinking=True)
-        async with m.bot.lock:
-            await m.freeze()
-        await inter.followup.send("Standings frozen. Medal winners and tickets are posted.", ephemeral=True)
+        try:
+            async with m.bot.lock:
+                done = await m.freeze()
+        except Exception as e:
+            log.exception("Event freeze failed")
+            await inter.followup.send(f"Freeze failed, nothing was frozen: {e}", ephemeral=True)
+            return
+        await inter.followup.send("Standings frozen. Medal winners and tickets are posted." if done
+                                  else "Already frozen.", ephemeral=True)
 
     @group.command(name="draw", description="Run the Christmas Eve raffle live in this channel")
     @app_commands.describe(prizes="Prizes separated by ; (biggest first)",
@@ -266,10 +299,20 @@ def build_event_commands(m: EventManager) -> app_commands.Group:
         if not prize_list:
             await inter.response.send_message("Name at least one prize.", ephemeral=True)
             return
-        redraw = m.store.last_draw() is not None
-        await inter.response.send_message("Drawing… 🎲", ephemeral=True)
-        if redraw:
-            await inter.channel.send("⚠️ **This is a re-draw.** The earlier draw is replaced.")
-        await m.run_draw(inter.channel, prize_list, seed or secrets.token_hex(8))
+        if m.draw_lock.locked():
+            await inter.response.send_message("A draw is running right now.", ephemeral=True)
+            return
+        async with m.draw_lock:
+            redraw = m.store.last_draw() is not None
+            await inter.response.send_message("Drawing… 🎲", ephemeral=True)
+            try:
+                if redraw:
+                    await inter.channel.send("⚠️ **This is a re-draw.** The earlier draw is replaced.")
+                await m.run_draw(inter.channel, prize_list, seed or secrets.token_hex(8))
+            except Exception as e:
+                log.exception("Raffle draw failed")
+                await inter.followup.send(
+                    f"Posting the draw failed ({e}). The result is saved; check before drawing again.",
+                    ephemeral=True)
 
     return group

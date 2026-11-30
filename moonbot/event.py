@@ -77,8 +77,10 @@ class Players:
 
 
 def build_players(rows: list[dict], corp_id: int) -> Players:
-    """Rows: user_id, character_id, main_character_id, corporation_id, name, total_sp.
-    A player (SeAT account) counts only if its main is in `corp_id`."""
+    """Rows: user_id, character_id, main_character_id, main_corporation_id, main_name,
+    total_sp (one row per character with a live SeAT token; main_* describe the account's
+    main, even if the main's own token is gone). A player counts only if its main is in
+    `corp_id`."""
     registered = {int(r["character_id"]) for r in rows}
     by_user: dict[int, list[dict]] = {}
     for r in rows:
@@ -87,14 +89,13 @@ def build_players(rows: list[dict], corp_id: int) -> Players:
     names: dict[int, str] = {}
     newbros: set[int] = set()
     for uid, chars in by_user.items():
-        main = next((c for c in chars if c["main_character_id"] is not None
-                     and int(c["character_id"]) == int(c["main_character_id"])), None)
-        if main is None or main["corporation_id"] is None or int(main["corporation_id"]) != corp_id:
+        main = chars[0]
+        if main["main_character_id"] is None or main["main_corporation_id"] is None                 or int(main["main_corporation_id"]) != corp_id:
             continue
         for c in chars:
             c2p[int(c["character_id"])] = uid
-        if main["name"]:
-            names[uid] = main["name"]
+        if main["main_name"]:
+            names[uid] = main["main_name"]
         if all(c["total_sp"] is not None and int(c["total_sp"]) < NEWBRO_SP for c in chars):
             newbros.add(uid)
     return Players(c2p, names, registered, newbros)
@@ -184,7 +185,9 @@ def score_pvp(data: dict, players: Players, window: Window, corp_id: int) -> lis
     return [Score(pid, p[0], p[1]) for pid, p in points.items()]
 
 
-INDUSTRY_DONE = ("ready", "delivered")
+# ESI keeps finished jobs "active" until delivered; SeatDb only returns active jobs whose
+# end_date has passed.
+INDUSTRY_DONE = ("active", "ready", "delivered")
 
 
 def score_industry(data: list[dict], players: Players, window: Window, corp_id: int) -> list[Score]:

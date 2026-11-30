@@ -195,10 +195,11 @@ class SeatDb:
     async def event_players(self) -> list[dict]:
         """One row per SeAT-registered character with its account, main, corp and SP."""
         return await self._rows(
-            "SELECT rt.user_id, rt.character_id, u.main_character_id, a.corporation_id, "
-            "ci.name, s.total_sp FROM refresh_tokens rt JOIN users u ON u.id = rt.user_id "
-            "LEFT JOIN character_affiliations a ON a.character_id = rt.character_id "
-            "LEFT JOIN character_infos ci ON ci.character_id = rt.character_id "
+            "SELECT rt.user_id, rt.character_id, u.main_character_id, "
+            "ma.corporation_id AS main_corporation_id, mi.name AS main_name, s.total_sp "
+            "FROM refresh_tokens rt JOIN users u ON u.id = rt.user_id "
+            "LEFT JOIN character_affiliations ma ON ma.character_id = u.main_character_id "
+            "LEFT JOIN character_infos mi ON mi.character_id = u.main_character_id "
             "LEFT JOIN character_info_skills s ON s.character_id = rt.character_id "
             "WHERE rt.deleted_at IS NULL", [])
 
@@ -241,7 +242,8 @@ class SeatDb:
         if not char_ids:
             return []
         part = ("SELECT job_id, installer_id, status, end_date, duration FROM {t} "
-                f"WHERE installer_id IN ({_ph(len(char_ids))}) AND status IN ('ready', 'delivered') "
+                f"WHERE installer_id IN ({_ph(len(char_ids))}) AND (status IN ('ready', 'delivered') "
+                "OR (status = 'active' AND end_date <= UTC_TIMESTAMP())) "
                 "AND end_date >= %s AND end_date < %s")
         args = [*char_ids, _sqlts(window.start), _sqlts(window.end)]
         return await self._rows(part.format(t="character_industry_jobs") + " UNION ALL "

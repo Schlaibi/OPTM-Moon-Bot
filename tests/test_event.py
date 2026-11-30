@@ -1,6 +1,7 @@
 import asyncio
 from datetime import date, datetime
 
+from moonbot.event import DEFAULT_WINDOW as E_DEFAULT  # noqa: E402
 from moonbot.event import (DEFAULT_WINDOW, UTC, Score, Standing, Ticket, Window, draw,
                            medal_winners, raffle_tickets, build_players, rank,
                            rats_in_reason, score_industry, score_mining, score_pve,
@@ -32,18 +33,19 @@ def test_should_refresh_once_after_downtime():
     assert not should_refresh(d(11, 45), d(20))
 
 
-def prow(user, char, main, corp, name, sp=50_000_000):
+def prow(user, char, main, main_corp, main_name, sp=50_000_000):
+    """One SeAT character row; main_corp / main_name describe the account's main."""
     return dict(user_id=user, character_id=char, main_character_id=main,
-                corporation_id=corp, name=name, total_sp=sp)
+                main_corporation_id=main_corp, main_name=main_name, total_sp=sp)
 
 
 def test_players_main_in_corp_with_outside_alt():
-    p = build_players([prow(1, 10, 10, CORP, "Main"), prow(1, 11, 10, 999, "Alt")], CORP)
+    p = build_players([prow(1, 10, 10, CORP, "Main"), prow(1, 11, 10, CORP, "Main")], CORP)
     assert p.char_to_player == {10: 1, 11: 1} and p.names == {1: "Main"}
 
 
 def test_players_alt_in_corp_but_main_outside_is_excluded():
-    p = build_players([prow(2, 20, 20, 999, "M"), prow(2, 21, 20, CORP, "A")], CORP)
+    p = build_players([prow(2, 20, 20, 999, "M"), prow(2, 21, 20, 999, "M")], CORP)
     assert p.char_to_player == {} and p.registered_ids == {20, 21}
 
 
@@ -101,7 +103,8 @@ def test_industry_dedupe_status_and_half_points():
     job = lambda i, st, dur: dict(job_id=i, installer_id=10, status=st, end_date=t, duration=dur)  # noqa: E731
     rows = [job(1, "delivered", 7200), job(1, "delivered", 7200), job(2, "ready", 600),
             job(3, "cancelled", 7200), job(4, "active", 7200)]
-    assert score_industry(rows, players, DEFAULT_WINDOW, CORP) == [Score(1, 1.5, 2)]
+    # job 4 is "active" but SeatDb only returns active jobs whose end_date has passed
+    assert score_industry(rows, players, DEFAULT_WINDOW, CORP) == [Score(1, 2.5, 3)]
 
 
 def st(pid, r, newbro=False):
@@ -204,3 +207,80 @@ def test_refresh_after_window_end_freezes_and_keeps_failed_category():
     assert store.standings_frozen()
     assert store.standings("pve")[0].points == 3 and store.standings("mining")[0].points == 1
     asyncio.run(m.refresh(datetime(2026, 12, 25, 12, tzinfo=UTC)))  # no-op once frozen
+
+
+def test_players_main_without_live_token_still_counts():
+    p = build_players([prow(1, 11, 10, CORP, "Main")], CORP)  # main's token deleted in SeAT
+    assert p.char_to_player == {11: 1} and p.names == {1: "Main"}
+
+
+def test_industry_counts_finished_jobs_still_shown_active():
+    players = build_players([prow(1, 10, 10, CORP, "M")], CORP)
+    t = datetime(2026, 12, 4, tzinfo=UTC)
+    rows = [dict(job_id=7, installer_id=10, status="active", end_date=t, duration=7200)]
+    assert score_industry(rows, players, DEFAULT_WINDOW, CORP) == [Score(1, 1, 1)]
+
+
+class EmptyDb(FakeDb):
+    async def event_mining(self, ids, w):
+        return []
+
+    async def event_pve(self, ids, w):
+        return []
+
+
+def _manager(db=None, store=None):
+    from moonbot.event_bot import EventManager
+    from moonbot.store import Store
+    return EventManager(bot=None, seatdb=db or FakeDb(), store=store or Store(":memory:"), corp_id=CORP)
+
+
+def test_dry_run_on_past_window_does_not_freeze_and_window_reset_unfreezes():
+    m = _manager()
+    assert m.set_window(datetime(2026, 11, 1, tzinfo=UTC), datetime(2026, 11, 24, 11, tzinfo=UTC))
+    asyncio.run(m.refresh(datetime(2026, 11, 30, tzinfo=UTC), allow_freeze=False))
+    assert not m.store.standings_frozen() and m.store.standings("mining") == []  # Dec row outside Nov
+    asyncio.run(m.freeze())
+    assert m.store.standings_frozen()
+    assert m.set_window(E_DEFAULT.start, E_DEFAULT.end)
+    assert not m.store.standings_frozen() and m.store.standings("pve") == []
+
+
+def test_window_change_refused_after_draw():
+    m = _manager()
+    m.store.add_draw("s", "t", "[]")
+    assert not m.set_window(E_DEFAULT.start, E_DEFAULT.end)
+
+
+def test_freeze_with_no_activity_sticks_and_runs_once():
+    m = _manager(EmptyDb())
+    assert asyncio.run(m.freeze()) is True
+    assert m.store.standings_frozen()
+    assert asyncio.run(m.freeze()) is False
+
+
+def test_newbro_toggle_refused_after_freeze():
+    m = _manager(EmptyDb())
+    assert m.set_newbros(True)
+    asyncio.run(m.freeze())
+    assert not m.set_newbros(False) and m.newbro_tickets()
+
+
+class BrokenChannel:
+    def __init__(self):
+        self.sent = 0
+
+    async def send(self, *a, **k):
+        self.sent += 1
+        if self.sent > 1:
+            raise RuntimeError("discord hiccup")
+
+
+def test_draw_is_recorded_before_announcing():
+    m = _manager()
+    m.store.save_standings("pve", [Standing(1, "A", 3, 0, 1, False)], frozen=True)
+    m.store.set("event_frozen", "1")
+    import pytest
+    with pytest.raises(RuntimeError):
+        asyncio.run(m.run_draw(BrokenChannel(), ["Big"], "seed", pause=0))
+    assert m.store.last_draw()["seed"] == "seed"

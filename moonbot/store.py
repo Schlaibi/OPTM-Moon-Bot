@@ -215,11 +215,17 @@ class Store:
         return [Standing(pid, name, pts, tb, rk, bool(nb)) for pid, name, pts, tb, rk, nb in rows]
 
     def clear_standings(self) -> None:
-        self.db.execute("DELETE FROM event_standings WHERE frozen=0")
+        """Start over: drop all standings, frozen ones included, and unfreeze."""
+        self.db.execute("DELETE FROM event_standings")
         self.db.commit()
+        self.set("event_frozen", None)
+
+    def set_frozen(self) -> None:
+        self.set("event_frozen", "1")
 
     def standings_frozen(self) -> bool:
-        return self.db.execute("SELECT 1 FROM event_standings WHERE frozen=1").fetchone() is not None
+        return self.get("event_frozen") == "1" or self.db.execute(
+            "SELECT 1 FROM event_standings WHERE frozen=1").fetchone() is not None
 
     def event_messages(self) -> dict[str, tuple[int, int]]:
         rows = self.db.execute("SELECT key, channel_id, message_id FROM event_messages")
