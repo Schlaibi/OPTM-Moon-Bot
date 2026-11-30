@@ -114,6 +114,22 @@ Hat SeAT die Strukturen des Vermieters (euer Charakter hat dort Rollen), zeigt d
 
 Sprüche für die Pop-Nachricht stehen in `moonbot/messages.py`, einfach erweitern.
 
+## Christmas Event
+Leaderboards für 1.–24. Dezember (Mining, PvE, PvP, Industry), gelesen aus der SeAT-DB. **Braucht `SEAT_DB_HOST`.** Ein Spieler = ein SeAT-Account; er zählt, wenn sein Main in `CORP_ID` ist, alle registrierten Alts zählen mit. Regeln: `docs/superpowers/specs/2026-11-30-christmas-event-trackers-design.md`.
+
+| Befehl | Wirkung |
+|---|---|
+| `/event setup channel:` | Event-Kanal setzen, Header + ein Post pro Kategorie |
+| `/event refresh` | Sofort neu aus SeAT berechnen |
+| `/event newbros enabled:` | Top 3 Newbros (< 20M SP) pro Kategorie bekommen zusätzlich ein Los |
+| `/event window start: end:` | Zeitraum ändern (EVE-Zeit, `YYYY-MM-DD HH:MM`), Standard 01.12. 00:00 → 24.12. 11:00 |
+| `/event freeze` | Letzte Berechnung, Stand einfrieren, Medaillen + Losliste posten (passiert sonst automatisch nach Ende) |
+| `/event draw prizes: seed:` | Verlosung live im aktuellen Kanal, Preise mit `;` getrennt (größter zuerst), ein Preis pro Spieler |
+
+Aktualisiert wird einmal am Tag nach Downtime (ab 11:30 EVE). Schlägt eine Kategorie fehl, bleibt ihr letzter Stand stehen (roter Post). Die Ziehung ist mit Seed + Losliste nachprüfbar (`moonbot/event.py: draw`).
+
+**Probelauf:** `/event window start:2026-11-01 00:00 end:2026-11-24 11:00`, `/event setup` in einem Testkanal, 2–3 Spieler mit SeAT vergleichen, dann `/event window start:2026-12-01 00:00 end:2026-12-24 11:00` und `/event setup` im echten Kanal.
+
 ## Entwicklung
 ```bash
 pip install -r requirements.txt pytest

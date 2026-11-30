@@ -1,0 +1,286 @@
+import asyncio
+from datetime import date, datetime
+
+from moonbot.event import DEFAULT_WINDOW as E_DEFAULT  # noqa: E402
+from moonbot.event import (DEFAULT_WINDOW, UTC, Score, Standing, Ticket, Window, draw,
+                           medal_winners, raffle_tickets, build_players, rank,
+                           rats_in_reason, score_industry, score_mining, score_pve,
+                           score_pvp, should_refresh)
+
+CORP = 98000001
+
+
+def test_rank_shares_places_and_drops_zero():
+    s = [Score(1, 5, 2), Score(2, 5, 2), Score(3, 7, 0), Score(4, 1, 0), Score(5, 0, 0)]
+    out = rank(s, {1: "B", 2: "A", 3: "C"}, newbros={4})
+    assert [(x.player_id, x.rank) for x in out] == [(3, 1), (2, 2), (1, 2), (4, 4)]
+    assert out[-1].name == "Player 4" and out[-1].newbro
+
+
+def test_window_edges():
+    w = Window(datetime(2026, 12, 1, tzinfo=UTC), datetime(2026, 12, 24, 11, tzinfo=UTC))
+    assert w.contains(datetime(2026, 12, 1, tzinfo=UTC))
+    assert not w.contains(datetime(2026, 12, 24, 11, tzinfo=UTC))
+    assert w.contains_date(date(2026, 12, 24)) and not w.contains_date(date(2026, 11, 30))
+    assert DEFAULT_WINDOW == w
+
+
+def test_should_refresh_once_after_downtime():
+    d = lambda h, m=0: datetime(2026, 12, 5, h, m, tzinfo=UTC)  # noqa: E731
+    assert should_refresh(None, d(3))
+    assert not should_refresh(d(3), d(11, 15))
+    assert should_refresh(d(3), d(11, 45))
+    assert not should_refresh(d(11, 45), d(20))
+
+
+def prow(user, char, main, main_corp, main_name, sp=50_000_000):
+    """One SeAT character row; main_corp / main_name describe the account's main."""
+    return dict(user_id=user, character_id=char, main_character_id=main,
+                main_corporation_id=main_corp, main_name=main_name, total_sp=sp)
+
+
+def test_players_main_in_corp_with_outside_alt():
+    p = build_players([prow(1, 10, 10, CORP, "Main"), prow(1, 11, 10, CORP, "Main")], CORP)
+    assert p.char_to_player == {10: 1, 11: 1} and p.names == {1: "Main"}
+
+
+def test_players_alt_in_corp_but_main_outside_is_excluded():
+    p = build_players([prow(2, 20, 20, 999, "M"), prow(2, 21, 20, 999, "M")], CORP)
+    assert p.char_to_player == {} and p.registered_ids == {20, 21}
+
+
+def test_newbro_needs_all_chars_under_20m():
+    rows = [prow(3, 30, 30, CORP, "N", 5_000_000), prow(4, 40, 40, CORP, "V", 5_000_000),
+            prow(4, 41, 40, CORP, "V2", 25_000_000), prow(5, 50, 50, CORP, "U", None)]
+    assert build_players(rows, CORP).newbros == {3}
+
+
+def test_mining_alts_merge_days_and_kinds():
+    players = build_players([prow(1, 10, 10, CORP, "M"), prow(1, 11, 10, CORP, "A")], CORP)
+    rows = [dict(character_id=10, date=date(2026, 12, 2), group_id=450, category_id=25),
+            dict(character_id=11, date=date(2026, 12, 2), group_id=465, category_id=25),
+            dict(character_id=11, date=date(2026, 12, 2), group_id=1884, category_id=25),
+            dict(character_id=10, date=date(2026, 12, 3), group_id=711, category_id=2),
+            dict(character_id=10, date=date(2026, 11, 30), group_id=450, category_id=25),
+            dict(character_id=99, date=date(2026, 12, 2), group_id=450, category_id=25)]
+    assert score_mining(rows, players, DEFAULT_WINDOW, CORP) == [Score(1, 4, 2)]
+
+
+def test_rats_in_reason_tolerates_garbage():
+    assert rats_in_reason("23317: 3,23321: 2") == 5
+    assert rats_in_reason(None) == 1 and rats_in_reason("") == 1 and rats_in_reason("abc") == 1
+
+
+def test_pve_days_and_rats_per_day():
+    players = build_players([prow(1, 10, 10, CORP, "M")], CORP)
+    t = lambda d, h: datetime(2026, 12, d, h, tzinfo=UTC)  # noqa: E731
+    rows = [dict(character_id=10, date=t(2, 1), ref_type="bounty_prizes", reason="1: 4"),
+            dict(character_id=10, date=t(2, 9), ref_type="ess_escrow_transfer", reason=None),
+            dict(character_id=10, date=t(5, 1), ref_type="agent_mission_reward", reason=None),
+            dict(character_id=10, date=t(6, 1), ref_type="player_donation", reason=None)]
+    assert score_pve(rows, players, DEFAULT_WINDOW, CORP) == [Score(1, 2, 2.0)]
+
+
+def test_pvp_once_per_killmail_and_exclusions():
+    players = build_players([prow(1, 10, 10, CORP, "M"), prow(1, 11, 10, CORP, "A"),
+                             prow(2, 20, 20, 777, "Other")], CORP)
+    t = datetime(2026, 12, 3, tzinfo=UTC)
+    data = {"attackers": [dict(killmail_id=1, character_id=10, final_blow=0, killmail_time=t),
+                          dict(killmail_id=1, character_id=11, final_blow=1, killmail_time=t),
+                          dict(killmail_id=2, character_id=10, final_blow=1, killmail_time=t),
+                          dict(killmail_id=3, character_id=10, final_blow=1, killmail_time=t),
+                          dict(killmail_id=4, character_id=10, final_blow=0, killmail_time=t)],
+            "victims": [dict(killmail_id=1, character_id=500, corporation_id=1),
+                        dict(killmail_id=2, character_id=501, corporation_id=CORP),
+                        dict(killmail_id=3, character_id=20, corporation_id=777),
+                        dict(killmail_id=4, character_id=None, corporation_id=5)]}
+    assert score_pvp(data, players, DEFAULT_WINDOW, CORP) == [Score(1, 3, 1)]
+
+
+def test_industry_dedupe_status_and_half_points():
+    players = build_players([prow(1, 10, 10, CORP, "M")], CORP)
+    t = datetime(2026, 12, 4, tzinfo=UTC)
+    job = lambda i, st, dur: dict(job_id=i, installer_id=10, status=st, end_date=t, duration=dur)  # noqa: E731
+    rows = [job(1, "delivered", 7200), job(1, "delivered", 7200), job(2, "ready", 600),
+            job(3, "cancelled", 7200), job(4, "active", 7200)]
+    # job 4 is "active" but SeatDb only returns active jobs whose end_date has passed
+    assert score_industry(rows, players, DEFAULT_WINDOW, CORP) == [Score(1, 2.5, 3)]
+
+
+def st(pid, r, newbro=False):
+    return Standing(pid, f"P{pid}", 20 - r, 0, r, newbro)
+
+
+def test_tickets_top10_ties_and_newbros():
+    board = [st(i, i) for i in range(1, 10)] + [st(10, 10), st(11, 10), st(12, 12, True),
+             st(13, 13), st(14, 14, True), st(15, 15, True), st(16, 16, True)]
+    plain = raffle_tickets({"pve": board}, newbro_tickets=False)
+    assert [t.player_id for t in plain] == list(range(1, 12))
+    extra = raffle_tickets({"pve": board}, newbro_tickets=True)
+    assert [t.player_id for t in extra][11:] == [12, 14, 15]
+
+
+def test_medals_shared():
+    m = medal_winners({"pvp": [st(1, 1), st(2, 1), st(3, 3), st(4, 4)]})
+    assert [(medal, s.player_id) for medal, s in m["pvp"]] == [("Gold", 1), ("Gold", 2), ("Bronze", 3)]
+
+
+def test_draw_reproducible_one_prize_per_player_runs_out():
+    tickets = [Ticket(1, "pve"), Ticket(1, "pvp"), Ticket(2, "pve")]
+    names = {1: "A", 2: "B"}
+    a = draw(tickets, ["Big", "Mid", "Small"], "jingle", names)
+    assert a == draw(list(reversed(tickets)), ["Big", "Mid", "Small"], "jingle", names)
+    assert sorted(p for _, p in a[:2]) == [1, 2] and a[2] == ("Small", None)
+
+
+def test_utc_makes_db_datetimes_comparable():
+    from moonbot.clients import _utc
+    assert DEFAULT_WINDOW.contains(_utc(datetime(2026, 12, 2, 5)))
+    assert _utc(date(2026, 12, 2)) == date(2026, 12, 2)
+
+
+def test_category_embed_cutoff_medals_and_halves():
+    from moonbot.event import CATEGORIES
+    from moonbot.event_messages import build_category
+    rows = [Standing(i, f"P{i}", 20 - i + 0.5, 0, i, i == 2) for i in range(1, 13)]
+    d = build_category(CATEGORIES[3], rows, None, stale=False)["description"]
+    assert d.startswith("🥇 P1") and "P2 🌱" in d and "19½" in d and "4. P4" in d
+    assert d.index("raffle cut-off") > d.index("P10") and d.index("raffle cut-off") < d.index("P11")
+
+
+def test_category_embed_empty_and_stale():
+    from moonbot.event import CATEGORIES
+    from moonbot.event_messages import build_category
+    e = build_category(CATEGORIES[0], [], None, stale=True)
+    assert e["description"] == "No activity yet" and "SeAT query failed" in e["footer"]["text"]
+
+
+def test_draw_embed_shows_undrawn_prizes():
+    from moonbot.event_messages import build_draw
+    d = build_draw("jingle", [("Big", "Alice"), ("Small", None)])["description"]
+    assert "Alice" in d and "not drawn" in d and "jingle" in d
+
+
+class FakeDb:
+    async def event_players(self):
+        return [prow(1, 10, 10, CORP, "M")]
+
+    async def event_mining(self, ids, w):
+        return [dict(character_id=10, date=date(2026, 12, 2), group_id=450, category_id=25)]
+
+    async def event_pve(self, ids, w):
+        raise RuntimeError("db down")
+
+    async def event_pvp(self, ids, w):
+        return {"attackers": [], "victims": []}
+
+    async def event_industry(self, ids, w):
+        return []
+
+
+def test_compute_marks_failed_category_stale():
+    from moonbot.event_bot import EventManager
+    from moonbot.store import Store
+    m = EventManager(bot=None, seatdb=FakeDb(), store=Store(":memory:"), corp_id=CORP)
+    standings, stale, players = asyncio.run(m.compute())
+    assert standings["mining"][0].points == 1 and stale == {"pve"} and players.names == {1: "M"}
+    assert "pve" not in standings
+
+
+def test_window_from_settings():
+    from moonbot.event_bot import EventManager
+    from moonbot.store import Store
+    store = Store(":memory:")
+    m = EventManager(bot=None, seatdb=None, store=store, corp_id=CORP)
+    assert m.window() == DEFAULT_WINDOW
+    store.set("event_start", "2026-11-01T00:00:00+00:00")
+    assert m.window().start == datetime(2026, 11, 1, tzinfo=UTC)
+
+
+def test_refresh_after_window_end_freezes_and_keeps_failed_category():
+    from moonbot.event_bot import EventManager
+    from moonbot.store import Store
+    store = Store(":memory:")
+    store.save_standings("pve", [Standing(1, "M", 3, 0, 1, False)])
+    m = EventManager(bot=None, seatdb=FakeDb(), store=store, corp_id=CORP)
+    asyncio.run(m.refresh(datetime(2026, 12, 24, 12, tzinfo=UTC)))
+    assert store.standings_frozen()
+    assert store.standings("pve")[0].points == 3 and store.standings("mining")[0].points == 1
+    asyncio.run(m.refresh(datetime(2026, 12, 25, 12, tzinfo=UTC)))  # no-op once frozen
+
+
+def test_players_main_without_live_token_still_counts():
+    p = build_players([prow(1, 11, 10, CORP, "Main")], CORP)  # main's token deleted in SeAT
+    assert p.char_to_player == {11: 1} and p.names == {1: "Main"}
+
+
+def test_industry_counts_finished_jobs_still_shown_active():
+    players = build_players([prow(1, 10, 10, CORP, "M")], CORP)
+    t = datetime(2026, 12, 4, tzinfo=UTC)
+    rows = [dict(job_id=7, installer_id=10, status="active", end_date=t, duration=7200)]
+    assert score_industry(rows, players, DEFAULT_WINDOW, CORP) == [Score(1, 1, 1)]
+
+
+class EmptyDb(FakeDb):
+    async def event_mining(self, ids, w):
+        return []
+
+    async def event_pve(self, ids, w):
+        return []
+
+
+def _manager(db=None, store=None):
+    from moonbot.event_bot import EventManager
+    from moonbot.store import Store
+    return EventManager(bot=None, seatdb=db or FakeDb(), store=store or Store(":memory:"), corp_id=CORP)
+
+
+def test_dry_run_on_past_window_does_not_freeze_and_window_reset_unfreezes():
+    m = _manager()
+    assert m.set_window(datetime(2026, 11, 1, tzinfo=UTC), datetime(2026, 11, 24, 11, tzinfo=UTC))
+    asyncio.run(m.refresh(datetime(2026, 11, 30, tzinfo=UTC), allow_freeze=False))
+    assert not m.store.standings_frozen() and m.store.standings("mining") == []  # Dec row outside Nov
+    asyncio.run(m.freeze())
+    assert m.store.standings_frozen()
+    assert m.set_window(E_DEFAULT.start, E_DEFAULT.end)
+    assert not m.store.standings_frozen() and m.store.standings("pve") == []
+
+
+def test_window_change_refused_after_draw():
+    m = _manager()
+    m.store.add_draw("s", "t", "[]")
+    assert not m.set_window(E_DEFAULT.start, E_DEFAULT.end)
+
+
+def test_freeze_with_no_activity_sticks_and_runs_once():
+    m = _manager(EmptyDb())
+    assert asyncio.run(m.freeze()) is True
+    assert m.store.standings_frozen()
+    assert asyncio.run(m.freeze()) is False
+
+
+def test_newbro_toggle_refused_after_freeze():
+    m = _manager(EmptyDb())
+    assert m.set_newbros(True)
+    asyncio.run(m.freeze())
+    assert not m.set_newbros(False) and m.newbro_tickets()
+
+
+class BrokenChannel:
+    def __init__(self):
+        self.sent = 0
+
+    async def send(self, *a, **k):
+        self.sent += 1
+        if self.sent > 1:
+            raise RuntimeError("discord hiccup")
+
+
+def test_draw_is_recorded_before_announcing():
+    m = _manager()
+    m.store.save_standings("pve", [Standing(1, "A", 3, 0, 1, False)], frozen=True)
+    m.store.set("event_frozen", "1")
+    import pytest
+    with pytest.raises(RuntimeError):
+        asyncio.run(m.run_draw(BrokenChannel(), ["Big"], "seed", pause=0))
+    assert m.store.last_draw()["seed"] == "seed"
