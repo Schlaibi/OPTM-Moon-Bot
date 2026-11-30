@@ -1,7 +1,10 @@
 """Christmas event: scoring of SeAT rows into per-category standings. No I/O here."""
 from __future__ import annotations
 
+import hashlib
+import random
 from dataclasses import dataclass
+from typing import Callable
 from datetime import date, datetime, timezone
 
 UTC = timezone.utc
@@ -200,3 +203,74 @@ def score_industry(data: list[dict], players: Players, window: Window, corp_id: 
         p[0] += 0.5 if int(r["duration"] or 0) < 3600 else 1
         p[1] += 1
     return [Score(pid, p[0], p[1]) for pid, p in points.items()]
+
+
+# ---------------------------------------------------------------- categories, medals, raffle
+
+@dataclass(frozen=True)
+class Category:
+    key: str
+    title: str
+    emoji: str
+    unit: str
+    fetch: str  # SeatDb method name
+    score: Callable[..., list[Score]]
+
+
+CATEGORIES: list[Category] = [
+    Category("mining", "Mining", "⛏️", "pts", "event_mining", score_mining),
+    Category("pve", "PvE", "👾", "days", "event_pve", score_pve),
+    Category("pvp", "PvP", "⚔️", "pts", "event_pvp", score_pvp),
+    Category("industry", "Industry", "🏭", "jobs", "event_industry", score_industry),
+]
+
+MEDALS = {1: "Gold", 2: "Silver", 3: "Bronze"}
+RAFFLE_TOP = 10
+NEWBRO_EXTRA = 3
+
+
+@dataclass(frozen=True)
+class Ticket:
+    player_id: int
+    category: str
+
+
+def medal_winners(standings: dict[str, list[Standing]]) -> dict[str, list[tuple[str, Standing]]]:
+    return {cat: [(MEDALS[s.rank], s) for s in rows if s.rank in MEDALS]
+            for cat, rows in standings.items()}
+
+
+def raffle_tickets(standings: dict[str, list[Standing]], newbro_tickets: bool) -> list[Ticket]:
+    """One ticket per category placement: rank <= 10 (ties at 10th all get in), plus
+    optionally the best 3 newbros outside the top 10."""
+    out: list[Ticket] = []
+    for cat, rows in standings.items():
+        out += [Ticket(s.player_id, cat) for s in rows if s.rank <= RAFFLE_TOP]
+        if newbro_tickets:
+            extra = [s for s in rows if s.rank > RAFFLE_TOP and s.newbro][:NEWBRO_EXTRA]
+            out += [Ticket(s.player_id, cat) for s in extra]
+    return out
+
+
+def ticket_text(tickets: list[Ticket], names: dict[int, str]) -> str:
+    return "
+".join(sorted(f"{t.category} · {names.get(t.player_id, f'Player {t.player_id}')}"
+                            for t in tickets))
+
+
+def draw(tickets: list[Ticket], prizes: list[str], seed: str,
+         names: dict[int, str]) -> list[tuple[str, int | None]]:
+    """Draw prizes in order, one prize per player. Reproducible from the posted seed and
+    ticket list: the RNG is seeded with sha256(seed + ticket list)."""
+    rng = random.Random(hashlib.sha256((seed + "
+" + ticket_text(tickets, names)).encode()).hexdigest())
+    pool = sorted(tickets, key=lambda t: (t.category, names.get(t.player_id, ""), t.player_id))
+    result: list[tuple[str, int | None]] = []
+    for prize in prizes:
+        if not pool:
+            result.append((prize, None))
+            continue
+        winner = rng.choice(pool).player_id
+        result.append((prize, winner))
+        pool = [t for t in pool if t.player_id != winner]
+    return result

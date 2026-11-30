@@ -1,7 +1,8 @@
 import asyncio
 from datetime import date, datetime
 
-from moonbot.event import (DEFAULT_WINDOW, UTC, Score, Window, build_players, rank,
+from moonbot.event import (DEFAULT_WINDOW, UTC, Score, Standing, Ticket, Window, draw,
+                           medal_winners, raffle_tickets, build_players, rank,
                            rats_in_reason, score_industry, score_mining, score_pve,
                            score_pvp, should_refresh)
 
@@ -101,3 +102,29 @@ def test_industry_dedupe_status_and_half_points():
     rows = [job(1, "delivered", 7200), job(1, "delivered", 7200), job(2, "ready", 600),
             job(3, "cancelled", 7200), job(4, "active", 7200)]
     assert score_industry(rows, players, DEFAULT_WINDOW, CORP) == [Score(1, 1.5, 2)]
+
+
+def st(pid, r, newbro=False):
+    return Standing(pid, f"P{pid}", 20 - r, 0, r, newbro)
+
+
+def test_tickets_top10_ties_and_newbros():
+    board = [st(i, i) for i in range(1, 10)] + [st(10, 10), st(11, 10), st(12, 12, True),
+             st(13, 13), st(14, 14, True), st(15, 15, True), st(16, 16, True)]
+    plain = raffle_tickets({"pve": board}, newbro_tickets=False)
+    assert [t.player_id for t in plain] == list(range(1, 12))
+    extra = raffle_tickets({"pve": board}, newbro_tickets=True)
+    assert [t.player_id for t in extra][11:] == [12, 14, 15]
+
+
+def test_medals_shared():
+    m = medal_winners({"pvp": [st(1, 1), st(2, 1), st(3, 3), st(4, 4)]})
+    assert [(medal, s.player_id) for medal, s in m["pvp"]] == [("Gold", 1), ("Gold", 2), ("Bronze", 3)]
+
+
+def test_draw_reproducible_one_prize_per_player_runs_out():
+    tickets = [Ticket(1, "pve"), Ticket(1, "pvp"), Ticket(2, "pve")]
+    names = {1: "A", 2: "B"}
+    a = draw(tickets, ["Big", "Mid", "Small"], "jingle", names)
+    assert a == draw(list(reversed(tickets)), ["Big", "Mid", "Small"], "jingle", names)
+    assert sorted(p for _, p in a[:2]) == [1, 2] and a[2] == ("Small", None)
