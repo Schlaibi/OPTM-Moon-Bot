@@ -1,0 +1,62 @@
+"""Christmas event: scoring of SeAT rows into per-category standings. No I/O here."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+
+UTC = timezone.utc
+
+
+@dataclass(frozen=True)
+class Window:
+    start: datetime
+    end: datetime
+
+    def contains(self, dt: datetime) -> bool:
+        return self.start <= dt < self.end
+
+    def contains_date(self, d: date) -> bool:
+        return self.start.date() <= d <= self.end.date()
+
+
+DEFAULT_WINDOW = Window(datetime(2026, 12, 1, tzinfo=UTC), datetime(2026, 12, 24, 11, tzinfo=UTC))
+
+
+@dataclass
+class Score:
+    player_id: int
+    points: float
+    tiebreak: float
+
+
+@dataclass
+class Standing:
+    player_id: int
+    name: str
+    points: float
+    tiebreak: float
+    rank: int
+    newbro: bool
+
+
+def rank(scores: list[Score], names: dict[int, str], newbros: set[int]) -> list[Standing]:
+    """Sort by points, then tiebreak (both descending), then name. Equal points and
+    tiebreak share a rank (1, 2, 2, 4). Players without points are left out."""
+    name = lambda pid: names.get(pid) or f"Player {pid}"  # noqa: E731
+    ordered = sorted((s for s in scores if s.points > 0),
+                     key=lambda s: (-s.points, -s.tiebreak, name(s.player_id).lower()))
+    out: list[Standing] = []
+    for i, s in enumerate(ordered):
+        prev = out[-1] if out else None
+        r = prev.rank if prev and (prev.points, prev.tiebreak) == (s.points, s.tiebreak) else i + 1
+        out.append(Standing(s.player_id, name(s.player_id), s.points, s.tiebreak, r,
+                            s.player_id in newbros))
+    return out
+
+
+def should_refresh(last: datetime | None, now: datetime) -> bool:
+    """Refresh once a day just after downtime (11:30 EVE), and on the first run."""
+    if last is None:
+        return True
+    today_1130 = now.replace(hour=11, minute=30, second=0, microsecond=0)
+    return last < today_1130 <= now
