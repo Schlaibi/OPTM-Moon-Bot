@@ -95,3 +95,64 @@ def build_players(rows: list[dict], corp_id: int) -> Players:
         if all(c["total_sp"] is not None and int(c["total_sp"]) < NEWBRO_SP for c in chars):
             newbros.add(uid)
     return Players(c2p, names, registered, newbros)
+
+
+# ---------------------------------------------------------------- category scoring
+
+MOON_ORE_GROUPS = {1884, 1920, 1921, 1922, 1923}
+ICE_GROUPS = {465}
+GAS_GROUPS = {711}
+ASTEROID_CATEGORY = 25
+PVE_REF_TYPES = ("bounty_prizes", "ess_escrow_transfer", "agent_mission_reward")
+
+
+def mining_kind(group_id: int, category_id: int) -> str | None:
+    if group_id in MOON_ORE_GROUPS:
+        return "moon"
+    if group_id in ICE_GROUPS:
+        return "ice"
+    if group_id in GAS_GROUPS:
+        return "gas"
+    if category_id == ASTEROID_CATEGORY:
+        return "ore"
+    return None
+
+
+def score_mining(data: list[dict], players: Players, window: Window, corp_id: int) -> list[Score]:
+    """1 point per day mined + 1 per extra kind (ore, moon ore, ice, gas) that day.
+    Tiebreak: days mined."""
+    kinds: dict[int, dict[date, set[str]]] = {}
+    for r in data:
+        pid = players.char_to_player.get(int(r["character_id"]))
+        d = r["date"].date() if isinstance(r["date"], datetime) else r["date"]
+        kind = mining_kind(int(r["group_id"] or 0), int(r["category_id"] or 0))
+        if pid is None or kind is None or not window.contains_date(d):
+            continue
+        kinds.setdefault(pid, {}).setdefault(d, set()).add(kind)
+    return [Score(pid, sum(len(k) for k in days.values()), len(days)) for pid, days in kinds.items()]
+
+
+def rats_in_reason(reason: str | None) -> int:
+    """Rats in a bounty journal reason ("typeID: count,typeID: count"); 1 if unreadable."""
+    total = 0
+    for part in (reason or "").split(","):
+        _, sep, count = part.partition(":")
+        try:
+            total += int(count.strip()) if sep else 0
+        except ValueError:
+            return 1
+    return total or 1
+
+
+def score_pve(data: list[dict], players: Players, window: Window, corp_id: int) -> list[Score]:
+    """1 point per day with a bounty / ESS / mission payout. Tiebreak: rats per active day."""
+    days: dict[int, set[date]] = {}
+    rats: dict[int, int] = {}
+    for r in data:
+        pid = players.char_to_player.get(int(r["character_id"]))
+        if pid is None or r["ref_type"] not in PVE_REF_TYPES or not window.contains(r["date"]):
+            continue
+        days.setdefault(pid, set()).add(r["date"].date())
+        if r["ref_type"] == "bounty_prizes":
+            rats[pid] = rats.get(pid, 0) + rats_in_reason(r["reason"])
+    return [Score(pid, len(d), round(rats.get(pid, 0) / len(d), 1)) for pid, d in days.items()]

@@ -2,7 +2,7 @@ import asyncio
 from datetime import date, datetime
 
 from moonbot.event import (DEFAULT_WINDOW, UTC, Score, Window, build_players, rank,
-                           should_refresh)
+                           rats_in_reason, score_mining, score_pve, should_refresh)
 
 CORP = 98000001
 
@@ -49,3 +49,29 @@ def test_newbro_needs_all_chars_under_20m():
     rows = [prow(3, 30, 30, CORP, "N", 5_000_000), prow(4, 40, 40, CORP, "V", 5_000_000),
             prow(4, 41, 40, CORP, "V2", 25_000_000), prow(5, 50, 50, CORP, "U", None)]
     assert build_players(rows, CORP).newbros == {3}
+
+
+def test_mining_alts_merge_days_and_kinds():
+    players = build_players([prow(1, 10, 10, CORP, "M"), prow(1, 11, 10, CORP, "A")], CORP)
+    rows = [dict(character_id=10, date=date(2026, 12, 2), group_id=450, category_id=25),
+            dict(character_id=11, date=date(2026, 12, 2), group_id=465, category_id=25),
+            dict(character_id=11, date=date(2026, 12, 2), group_id=1884, category_id=25),
+            dict(character_id=10, date=date(2026, 12, 3), group_id=711, category_id=2),
+            dict(character_id=10, date=date(2026, 11, 30), group_id=450, category_id=25),
+            dict(character_id=99, date=date(2026, 12, 2), group_id=450, category_id=25)]
+    assert score_mining(rows, players, DEFAULT_WINDOW, CORP) == [Score(1, 4, 2)]
+
+
+def test_rats_in_reason_tolerates_garbage():
+    assert rats_in_reason("23317: 3,23321: 2") == 5
+    assert rats_in_reason(None) == 1 and rats_in_reason("") == 1 and rats_in_reason("abc") == 1
+
+
+def test_pve_days_and_rats_per_day():
+    players = build_players([prow(1, 10, 10, CORP, "M")], CORP)
+    t = lambda d, h: datetime(2026, 12, d, h, tzinfo=UTC)  # noqa: E731
+    rows = [dict(character_id=10, date=t(2, 1), ref_type="bounty_prizes", reason="1: 4"),
+            dict(character_id=10, date=t(2, 9), ref_type="ess_escrow_transfer", reason=None),
+            dict(character_id=10, date=t(5, 1), ref_type="agent_mission_reward", reason=None),
+            dict(character_id=10, date=t(6, 1), ref_type="player_donation", reason=None)]
+    assert score_pve(rows, players, DEFAULT_WINDOW, CORP) == [Score(1, 2, 2.0)]
