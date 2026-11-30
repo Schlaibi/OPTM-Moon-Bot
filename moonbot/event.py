@@ -253,8 +253,7 @@ def raffle_tickets(standings: dict[str, list[Standing]], newbro_tickets: bool) -
 
 
 def ticket_text(tickets: list[Ticket], names: dict[int, str]) -> str:
-    return "
-".join(sorted(f"{t.category} · {names.get(t.player_id, f'Player {t.player_id}')}"
+    return "\n".join(sorted(f"{t.category} · {names.get(t.player_id, f'Player {t.player_id}')}"
                             for t in tickets))
 
 
@@ -262,8 +261,7 @@ def draw(tickets: list[Ticket], prizes: list[str], seed: str,
          names: dict[int, str]) -> list[tuple[str, int | None]]:
     """Draw prizes in order, one prize per player. Reproducible from the posted seed and
     ticket list: the RNG is seeded with sha256(seed + ticket list)."""
-    rng = random.Random(hashlib.sha256((seed + "
-" + ticket_text(tickets, names)).encode()).hexdigest())
+    rng = random.Random(hashlib.sha256((seed + "\n" + ticket_text(tickets, names)).encode()).hexdigest())
     pool = sorted(tickets, key=lambda t: (t.category, names.get(t.player_id, ""), t.player_id))
     result: list[tuple[str, int | None]] = []
     for prize in prizes:
