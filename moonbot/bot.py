@@ -12,7 +12,7 @@ from discord import app_commands
 from discord.ext import tasks
 
 from . import logic as L
-from .clients import EsiClient, SeatClient, SeatDb
+from .clients import EsiClient, SeatClient, SeatDb, ZkillClient
 from .event_bot import EventManager, build_event_commands
 from .messages import build_pop
 from .store import Store
@@ -82,6 +82,7 @@ class MoonBot(discord.Client):
         self.http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60))
         self.seat = SeatClient(self.http_session, SEAT_URL, SEAT_TOKEN)
         self.esi = EsiClient(self.http_session)
+        self.zkill = ZkillClient(self.http_session)
         self.seatdb = SeatDb(SEAT_DB_HOST, SEAT_DB_PORT, SEAT_DB_NAME, SEAT_DB_USER,
                              SEAT_DB_PASSWORD) if SEAT_DB_HOST else None
         log.info("Notification source: %s", f"SeAT DB @ {SEAT_DB_HOST}" if self.seatdb else "SeAT API")

@@ -49,6 +49,10 @@ CREATE TABLE IF NOT EXISTS event_standings (
     frozen INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (category, player_id)
 );
+CREATE TABLE IF NOT EXISTS event_killmails (
+    killmail_id INTEGER PRIMARY KEY,
+    data TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS event_approved (
     order_id INTEGER PRIMARY KEY,
     price REAL NOT NULL
@@ -276,3 +280,13 @@ class Store:
 
     def approved_prices(self) -> dict[int, float]:
         return dict(self.db.execute("SELECT order_id, price FROM event_approved"))
+
+    # killmails fetched from ESI for zKillboard kills (each fetched once)
+    def save_killmail(self, killmail_id: int, data: dict) -> None:
+        self.db.execute("INSERT OR REPLACE INTO event_killmails VALUES (?, ?)",
+                        (killmail_id, json.dumps(data)))
+        self.db.commit()
+
+    def cached_killmails(self) -> dict[int, dict]:
+        return {kid: json.loads(raw) for kid, raw in
+                self.db.execute("SELECT killmail_id, data FROM event_killmails")}

@@ -381,3 +381,31 @@ def merge_prices(jita: dict[int, float], esi: dict[int, float], type_ids) -> dic
 
 
 CATEGORIES.append(Category("market", "Market", "💰", "pts", "event_market", score_market))
+
+
+# ---------------------------------------------------------------- PvP from zKillboard
+
+def zkill_rows(killmails: list[dict]) -> dict:
+    """ESI killmails -> the same attacker/victim rows SeAT gives (NPC attackers dropped)."""
+    attackers, victims = [], []
+    for km in killmails:
+        kid = int(km["killmail_id"])
+        when = datetime.fromisoformat(km["killmail_time"].replace("Z", "+00:00"))
+        v = km.get("victim") or {}
+        victims.append(dict(killmail_id=kid, character_id=v.get("character_id"),
+                            corporation_id=v.get("corporation_id")))
+        for a in km.get("attackers") or []:
+            if a.get("character_id"):
+                attackers.append(dict(killmail_id=kid, character_id=a["character_id"],
+                                      final_blow=bool(a.get("final_blow")), killmail_time=when))
+    return {"attackers": attackers, "victims": victims}
+
+
+def merge_pvp(seat: dict, extra: dict) -> dict:
+    """SeAT rows plus rows of killmails SeAT doesn't have (SeAT only gets a killmail when
+    one of our pilots landed the final blow; zKillboard has every kill with OPTM on it)."""
+    known = {int(r["killmail_id"]) for r in seat["attackers"]} | \
+        {int(r["killmail_id"]) for r in seat["victims"]}
+    new = lambda rows: [r for r in rows if int(r["killmail_id"]) not in known]  # noqa: E731
+    return {"attackers": list(seat["attackers"]) + new(extra["attackers"]),
+            "victims": list(seat["victims"]) + new(extra["victims"])}

@@ -82,6 +82,38 @@ class EventManager:
     def market_configured(self) -> bool:
         return bool(self.store.get(K_STATION)) and bool(self.store.doctrine_ids())
 
+    async def event_pvp(self, char_ids, window: E.Window) -> dict:
+        """SeAT killmails plus every OPTM kill from zKillboard (full killmails from ESI,
+        cached in SQLite so each one is fetched once). zKillboard down -> cache only."""
+        seat = await self.seatdb.event_pvp(char_ids, window)
+        cache = self.store.cached_killmails()
+        zkill = getattr(self.bot, "zkill", None) if self.bot else None
+        if zkill is not None:
+            try:
+                refs = await zkill.kill_refs(self.corp_id, window)
+                for kid, _, full in refs:
+                    if full is not None and kid not in cache:
+                        self.store.save_killmail(kid, full)
+                        cache[kid] = full
+                missing = {k: h for k, h, _ in refs if k not in cache}.items()
+                sem = asyncio.Semaphore(10)
+
+                async def fetch(kid, khash):
+                    async with sem:
+                        try:
+                            km = await self.bot.esi.killmail(kid, khash)
+                        except Exception as e:
+                            log.warning("Killmail %s not loaded from ESI (%s)", kid, e)
+                            return
+                    self.store.save_killmail(kid, km)
+                    cache[kid] = km
+
+                await asyncio.gather(*(fetch(k, h) for k, h in missing))
+                log.info("zKillboard: %d kills, %d new killmails loaded", len(refs), len(missing))
+            except Exception as e:
+                log.warning("zKillboard not reachable, PvP uses cached killmails (%s)", e)
+        return E.merge_pvp(seat, E.zkill_rows(list(cache.values())))
+
     async def event_market(self, char_ids, window: E.Window) -> dict:
         """Everything score_market needs: orders, own-alt sales, item types, prices."""
         station = int(self.store.get(K_STATION))

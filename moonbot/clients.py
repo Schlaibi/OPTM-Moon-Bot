@@ -50,11 +50,27 @@ def verify_read_only(cur) -> None:
 
 def keepstar_query(query: str) -> tuple[str, list]:
     """SQL for the station picker: all Keepstars, or name matches with Keepstars first."""
-    base = "SELECT structure_id, name FROM universe_structures "
+    base = ("SELECT structure_id, name, (SELECT COUNT(*) FROM character_orders o "
+            "WHERE o.location_id = structure_id) AS orders FROM universe_structures ")
     if not query.strip():
         return base + "WHERE type_id = 35834 ORDER BY name LIMIT 25", []
     return (base + "WHERE name LIKE %s ORDER BY (type_id = 35834) DESC, name LIMIT 25",
             [f"%{query.strip()}%"])
+
+
+def parse_zkill_refs(data) -> list[tuple[int, str, dict | None]]:
+    """zKillboard list -> [(killmail id, hash, full killmail or None)]. Newer zKillboard
+    responses already contain the killmail (attackers, victim, time); older ones only id
+    and hash, then the killmail has to come from ESI. Malformed entries are skipped."""
+    out = []
+    for e in data if isinstance(data, list) else []:
+        if not (isinstance(e, dict) and e.get("killmail_id") and (e.get("zkb") or {}).get("hash")):
+            continue
+        full = None
+        if e.get("killmail_time") and "attackers" in e and "victim" in e:
+            full = {k: v for k, v in e.items() if k != "zkb"}
+        out.append((int(e["killmail_id"]), str(e["zkb"]["hash"]), full))
+    return out
 
 
 def _ph(n: int) -> str:
@@ -69,6 +85,7 @@ log = logging.getLogger(__name__)
 USER_AGENT = "MoonBot/1.0"
 ESI_BASE = "https://esi.evetech.net/latest"
 FUZZWORK = "https://market.fuzzwork.co.uk/aggregates/"
+ZKILL = "https://zkillboard.com/api"
 JITA_REGION = 10000002
 MAX_PAGES = 100
 
@@ -339,12 +356,20 @@ class SeatDb:
     async def keepstars(self, query: str) -> list[tuple[int, str]]:
         """Structures SeAT knows for the station picker: Keepstars, or names matching."""
         rows = await self._rows(*keepstar_query(query))
-        return [(int(r["structure_id"]), r["name"] or str(r["structure_id"])) for r in rows]
+        return [(int(r["structure_id"]),
+                 f"{r['name'] or 'unnamed'} · {r['orders']} orders · {r['structure_id']}")
+                for r in rows]
 
 
 class EsiClient:
     def __init__(self, session: aiohttp.ClientSession):
         self.s = session
+
+    async def killmail(self, killmail_id: int, killmail_hash: str) -> dict:
+        async with self.s.get(f"{ESI_BASE}/killmails/{killmail_id}/{killmail_hash}/",
+                              headers={"User-Agent": USER_AGENT}) as r:
+            r.raise_for_status()
+            return await r.json()
 
     async def jita_prices(self, type_ids) -> dict[int, float]:
         """Jita sell prices (5th percentile) from Fuzzwork's public market aggregates."""
@@ -400,3 +425,28 @@ class EsiClient:
                 for row in await r.json():
                     result[int(row["id"])] = row["name"]
         return result
+
+
+class ZkillClient:
+    """zKillboard's public API: ids and hashes of a corp's kills. Requests are spaced
+    about a second apart, as zKillboard asks."""
+
+    def __init__(self, session: aiohttp.ClientSession):
+        self.s = session
+
+    async def kill_refs(self, corp_id: int, window) -> list[tuple[int, str, dict | None]]:
+        out: list[tuple[int, str, dict | None]] = []
+        y, m = window.start.year, window.start.month
+        while (y, m) <= (window.end.year, window.end.month):
+            for page in range(1, 21):
+                url = f"{ZKILL}/kills/corporationID/{corp_id}/year/{y}/month/{m}/page/{page}/"
+                async with self.s.get(url, headers={"User-Agent": USER_AGENT + " (corp Discord bot)",
+                                                    "Accept-Encoding": "gzip"}) as r:
+                    r.raise_for_status()
+                    refs = parse_zkill_refs(await r.json(content_type=None))
+                await asyncio.sleep(1.1)
+                out += refs
+                if not refs:
+                    break
+            y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+        return out

@@ -494,6 +494,7 @@ def test_keepstar_query_shape():
     assert "type_id = 35834" in sql and "LIKE" not in sql and args == []
     sql, args = keepstar_query("Jita")
     assert "LIKE" in sql and "(type_id = 35834) DESC" in sql and args == ["%Jita%"]
+    assert "AS orders" in sql and "character_orders" in sql
 
 
 def test_ships_parser_rejects_module_export():
@@ -508,3 +509,102 @@ def test_load_doctrine_turns_csv_errors_into_value_error():
     m = _manager()
     with pytest.raises(ValueError):
         m.load_doctrine("module", "type_id,type_name\n1," + '"' + "x" * 200_000 + '"\n')
+
+
+ESI_KM = {"killmail_id": 77, "killmail_time": "2026-12-03T20:53:03Z",
+          "victim": {"character_id": 500, "corporation_id": 1, "ship_type_id": 587},
+          "attackers": [{"character_id": 10, "final_blow": False, "damage_done": 10},
+                        {"character_id": 900, "final_blow": True, "damage_done": 90},
+                        {"faction_id": 500010, "final_blow": False, "damage_done": 0}]}
+
+
+def test_zkill_rows_converts_esi_killmail():
+    from moonbot.event import zkill_rows
+    rows = zkill_rows([ESI_KM])
+    assert rows["victims"] == [dict(killmail_id=77, character_id=500, corporation_id=1)]
+    assert [(a["character_id"], a["final_blow"]) for a in rows["attackers"]] == [(10, False), (900, True)]
+    assert rows["attackers"][0]["killmail_time"] == datetime(2026, 12, 3, 20, 53, 3, tzinfo=UTC)
+
+
+def test_fleet_member_without_final_blow_scores_via_zkill():
+    from moonbot.event import merge_pvp, zkill_rows
+    p = build_players([prow(1, 10, 10, CORP, "M")], CORP)
+    seat = {"attackers": [], "victims": []}
+    assert score_pvp(merge_pvp(seat, zkill_rows([ESI_KM])), p, DEFAULT_WINDOW, CORP) == [Score(1, 1, 0)]
+
+
+def test_merge_pvp_keeps_seat_rows_and_adds_only_new_killmails():
+    from moonbot.event import merge_pvp
+    t = datetime(2026, 12, 3, tzinfo=UTC)
+    seat = {"attackers": [dict(killmail_id=1, character_id=10, final_blow=1, killmail_time=t)],
+            "victims": [dict(killmail_id=1, character_id=500, corporation_id=1)]}
+    zk = {"attackers": [dict(killmail_id=1, character_id=10, final_blow=0, killmail_time=t),
+                        dict(killmail_id=2, character_id=10, final_blow=0, killmail_time=t)],
+          "victims": [dict(killmail_id=1, character_id=500, corporation_id=1),
+                      dict(killmail_id=2, character_id=501, corporation_id=1)]}
+    m = merge_pvp(seat, zk)
+    assert sorted((a["killmail_id"], a["final_blow"]) for a in m["attackers"]) == [(1, 1), (2, 0)]
+    assert sorted(v["killmail_id"] for v in m["victims"]) == [1, 2]
+
+
+def test_parse_zkill_refs_skips_bad_entries():
+    from moonbot.clients import parse_zkill_refs
+    data = [{"killmail_id": 5, "zkb": {"hash": "abc"}}, {"killmail_id": 6}, "junk", {"zkb": {"hash": "x"}}]
+    assert parse_zkill_refs(data) == [(5, "abc", None)]
+    assert parse_zkill_refs({"error": "x"}) == []
+
+
+def test_parse_zkill_refs_keeps_full_killmails():
+    from moonbot.clients import parse_zkill_refs
+    full = dict(ESI_KM, zkb={"hash": "h"})
+    [(kid, khash, km)] = parse_zkill_refs([full])
+    assert (kid, khash) == (77, "h") and km["attackers"] == ESI_KM["attackers"] and "zkb" not in km
+
+
+class _FakeZkill:
+    def __init__(self, refs=None, fail=False):
+        self.refs, self.fail = refs or [], fail
+
+    async def kill_refs(self, corp_id, window):
+        if self.fail:
+            raise RuntimeError("zkill down")
+        return self.refs
+
+
+class _FakeEsi:
+    def __init__(self):
+        self.fetched = []
+
+    async def killmail(self, kid, khash):
+        self.fetched.append(kid)
+        return dict(ESI_KM, killmail_id=kid)
+
+
+class _FakeBot:
+    def __init__(self, zkill):
+        self.zkill, self.esi = zkill, _FakeEsi()
+
+
+def test_event_pvp_fetches_new_killmails_once_and_caches():
+    m = _manager()
+    m.bot = _FakeBot(_FakeZkill([(77, "h1", None), (78, "h2", None)]))
+    data = asyncio.run(m.event_pvp([10], DEFAULT_WINDOW))
+    assert sorted({a["killmail_id"] for a in data["attackers"]}) == [77, 78]
+    asyncio.run(m.event_pvp([10], DEFAULT_WINDOW))
+    assert sorted(m.bot.esi.fetched) == [77, 78]          # second run used the cache
+
+
+def test_event_pvp_uses_cache_when_zkill_is_down():
+    m = _manager()
+    m.store.save_killmail(77, ESI_KM)
+    m.bot = _FakeBot(_FakeZkill(fail=True))
+    data = asyncio.run(m.event_pvp([10], DEFAULT_WINDOW))
+    assert {a["killmail_id"] for a in data["attackers"]} == {77}
+
+
+def test_event_pvp_uses_full_killmails_from_zkill_without_esi():
+    m = _manager()
+    m.bot = _FakeBot(_FakeZkill([(77, "h1", dict(ESI_KM))]))
+    data = asyncio.run(m.event_pvp([10], DEFAULT_WINDOW))
+    assert {a["killmail_id"] for a in data["attackers"]} == {77} and m.bot.esi.fetched == []
+    assert 77 in m.store.cached_killmails()

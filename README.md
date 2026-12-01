@@ -132,6 +132,8 @@ Aktualisiert wird einmal am Tag nach Downtime (ab 11:30 EVE). Schlägt eine Kate
 
 **Market:** zählt Verkaufsorders auf dem Keepstar für Typen auf der Doktrin-Liste, die im Event eingestellt (oder umgepreist) wurden: offen oder ausverkauft = alles, storniert/abgelaufen = nur der verkaufte Teil. Preis höchstens Jita × 1,5 oder Jita + 250k (Jita-Preise von Fuzzwork, sonst ESI-Durchschnitt). Gewichte: Modul/Rig 1, Drohne 0,5, Munition 1 pro 1.000, Rümpfe 3/5/8. Verkäufe an eigene Alts zählen nicht. Regeln: `docs/superpowers/specs/2026-12-01-christmas-event-market-design.md`.
 
+**PvP:** SeAT bekommt von ESI nur Killmails, bei denen ein eigener Pilot den Final Blow hatte. Deshalb holt der Bot zusätzlich alle OPTM-Kills von zKillboard (öffentliche API, nur die Corp-ID wird gesendet, ~1 Anfrage pro Sekunde) und speichert die Killmails in der eigenen SQLite. Ist zKillboard nicht erreichbar, zählen die gespeicherten Killmails plus SeAT. Im Log steht nach jedem Refresh `zKillboard: N kills, M new killmails loaded`.
+
 **SeAT-DB nur lesend:** Jede Verbindung setzt `SET SESSION TRANSACTION READ ONLY`, MariaDB lehnt damit jedes Schreiben ab, auch mit SeATs eigenem DB-User.
 
 **Probelauf:** `/event window start:2026-11-01 00:00 end:2026-11-24 11:00`, `/event setup` in einem Testkanal, 2–3 Spieler mit SeAT vergleichen, dann `/event window start:2026-12-01 00:00 end:2026-12-24 11:00` und `/event setup` im echten Kanal. Für Market zusätzlich prüfen: `SELECT state, COUNT(*) FROM character_orders GROUP BY state` (es müssen auch `cancelled`/`expired` vorkommen, sonst läuft SeATs Order-History-Job nicht), der Keepstar erscheint in `/event market`, und `SELECT COUNT(*) FROM invMetaTypes` funktioniert.
