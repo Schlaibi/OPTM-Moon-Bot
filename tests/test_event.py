@@ -308,3 +308,53 @@ def test_item_weight_by_category_and_hull():
 def test_price_cap():
     from moonbot.event import price_cap
     assert price_cap(1_000) == 251_000 and price_cap(10_000_000) == 15_000_000
+
+
+def _order(oid, type_id=2961, price=100.0, total=10, remain=10, state="active",
+           char=10, loc=1, buy=0, day=3):
+    return dict(character_id=char, order_id=oid, type_id=type_id, location_id=loc,
+                is_buy_order=buy, price=price, volume_total=total, volume_remain=remain,
+                issued=datetime(2026, 12, day, tzinfo=UTC), state=state)
+
+
+def _market(orders, self_sales=(), jita=None):
+    return {"orders": orders, "self_sales": list(self_sales), "station": 1,
+            "doctrine": {2961, 582, 2488},
+            "types": {2961: (7, 55, 2), 582: (6, 25, 1), 2488: (8, 85, 1)},
+            "jita": jita or {2961: 100.0, 582: 100.0, 2488: 1.0}}
+
+
+def test_market_filters_and_unit_rules():
+    from moonbot.event import score_market
+    p = build_players([prow(1, 10, 10, CORP, "M"), prow(1, 11, 10, CORP, "M")], CORP)
+    orders = [_order(1),                                          # active: 10
+              _order(2, total=4, remain=0, state="expired"),      # sold out: 4
+              _order(3, total=10, remain=7, state="cancelled"),   # sold part: 3
+              _order(4, total=10, remain=6, state="expired"),     # expired rest: 4
+              _order(5, buy=1), _order(6, loc=2), _order(7, type_id=999),
+              _order(8, day=1, total=1, remain=1, char=11),       # alt, 1 Dec: 1
+              _order(9, type_id=582, total=2, remain=1, char=11),  # hull weight 3 -> 6
+              _order(10, type_id=2488, total=5000, remain=5000)]  # ammo -> 5
+    old = _order(11)
+    old["issued"] = datetime(2026, 11, 20, tzinfo=UTC)
+    s = score_market(_market(orders + [old]), p, DEFAULT_WINDOW, CORP)
+    assert s == [Score(1, 10 + 4 + 3 + 4 + 1 + 6 + 5, 4 + 3 + 4 + 1)]
+
+
+def test_market_price_cap_scores_zero_even_if_sold():
+    from moonbot.event import score_market
+    p = build_players([prow(1, 10, 10, CORP, "M")], CORP)
+    s = score_market(_market([_order(1, price=251_001, total=10, remain=2, state="cancelled")]),
+                     p, DEFAULT_WINDOW, CORP)
+    assert s in ([], [Score(1, 0, 0)])
+
+
+def test_market_own_alt_sales_deducted_and_floored():
+    from moonbot.event import score_market
+    p = build_players([prow(1, 10, 10, CORP, "M"), prow(1, 11, 10, CORP, "M"),
+                       prow(2, 20, 20, CORP, "X")], CORP)
+    sales = [dict(character_id=10, client_id=11, type_id=2961, quantity=50),   # own alt
+             dict(character_id=10, client_id=20, type_id=2961, quantity=3)]    # other player
+    s = score_market(_market([_order(1, total=10, remain=4, state="cancelled")], sales),
+                     p, DEFAULT_WINDOW, CORP)
+    assert s in ([], [Score(1, 0, 0)])

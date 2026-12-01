@@ -299,3 +299,45 @@ def item_weight(category_id: int, group_id: int, meta_group_id: int | None) -> f
 def price_cap(jita: float) -> float:
     """Highest price that still counts: Jita sell + 50%, or + 250k ISK for cheap items."""
     return max(jita * 1.5, jita + 250_000)
+
+
+def order_units(o: dict) -> tuple[int, int]:
+    """(units that count, units sold) for one order. Still up or sold out: everything
+    listed; cancelled or expired with a rest: only the sold part."""
+    total, remain = int(o["volume_total"]), int(o["volume_remain"])
+    sold = total - remain
+    if o["state"] == "active" or remain == 0:
+        return total, sold
+    return sold, sold
+
+
+def score_market(data: dict, players: Players, window: Window, corp_id: int) -> list[Score]:
+    """Doctrine sell orders at the staging station, placed in the event, priced at most
+    price_cap(Jita). Sales to the player's own alts are deducted. Tiebreak: units sold."""
+    doctrine, station, jita = data["doctrine"], data["station"], data["jita"]
+    per: dict[tuple[int, int], list[int]] = {}  # (player, type) -> [units, sold]
+    for o in data["orders"]:
+        pid = players.char_to_player.get(int(o["character_id"]))
+        tid = int(o["type_id"])
+        if (pid is None or o["is_buy_order"] or int(o["location_id"]) != station
+                or tid not in doctrine or not window.contains(o["issued"])):
+            continue
+        if tid in jita and float(o["price"]) > price_cap(jita[tid]):
+            continue
+        units, sold = order_units(o)
+        acc = per.setdefault((pid, tid), [0, 0])
+        acc[0] += units
+        acc[1] += sold
+    for s in data["self_sales"]:
+        seller = players.char_to_player.get(int(s["character_id"]))
+        buyer = players.char_to_player.get(int(s["client_id"] or 0))
+        key = (seller, int(s["type_id"]))
+        if seller is None or seller != buyer or key not in per:
+            continue
+        per[key] = [max(0, v - int(s["quantity"])) for v in per[key]]
+    totals: dict[int, list[float]] = {}
+    for (pid, tid), (units, sold) in per.items():
+        t = totals.setdefault(pid, [0.0, 0])
+        t[0] += units * item_weight(*data["types"].get(tid, (CAT_MODULE, 0, None)))
+        t[1] += sold
+    return [Score(pid, round(p, 3), s) for pid, (p, s) in totals.items()]
