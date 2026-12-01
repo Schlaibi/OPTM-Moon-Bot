@@ -12,6 +12,7 @@ import discord
 from discord import app_commands
 
 from . import event as E
+from .doctrine import parse_modules_csv, parse_ships_csv
 from .event_messages import build_category, build_draw, build_header, build_results
 from .store import Store
 
@@ -64,6 +65,15 @@ class EventManager:
         self.store.clear_standings()
         self.store.set(K_LAST, None)
         return True
+
+    def load_doctrine(self, source: str, text: str) -> int:
+        """Parse one seeding-tool export ("module" or "ship") and replace that list.
+        Raises ValueError for a file in the wrong format; the stored list stays."""
+        rows = (parse_modules_csv if source == "module" else parse_ships_csv)(text)
+        if not rows:
+            raise ValueError("no type ids found")
+        self.store.set_doctrine(source, rows)
+        return len(rows)
 
     def market_configured(self) -> bool:
         return bool(self.store.get(K_STATION)) and bool(self.store.doctrine_ids())
@@ -339,5 +349,49 @@ def build_event_commands(m: EventManager) -> app_commands.Group:
                 await inter.followup.send(
                     f"Posting the draw failed ({e}). The result is saved; check before drawing again.",
                     ephemeral=True)
+
+    @group.command(name="market", description="Choose the staging Keepstar for the market category")
+    @app_commands.describe(station="Structure SeAT knows (Keepstars are listed first)")
+    async def market(inter: discord.Interaction, station: str):
+        if await no_db(inter):
+            return
+        if not station.isdigit():
+            await inter.response.send_message("Pick the structure from the list.", ephemeral=True)
+            return
+        m.store.set(K_STATION, station)
+        await inter.response.send_message(
+            f"Market station set. Doctrine list: {m.store.doctrine_counts() or 'not loaded yet'}.",
+            ephemeral=True)
+
+    @market.autocomplete("station")
+    async def market_autocomplete(inter: discord.Interaction, current: str):
+        if m.seatdb is None:
+            return []
+        try:
+            rows = await m.seatdb.keepstars(current)
+        except Exception:
+            log.exception("Keepstar lookup failed")
+            return []
+        return [app_commands.Choice(name=name[:100], value=str(sid)) for sid, name in rows]
+
+    @group.command(name="doctrine", description="Load the doctrine lists (seeding tool CSV exports)")
+    @app_commands.describe(modules="Module export (type_id column)",
+                           ships="Ship export (one row per fit)")
+    async def doctrine(inter: discord.Interaction, modules: discord.Attachment | None = None,
+                       ships: discord.Attachment | None = None):
+        if modules is None and ships is None:
+            await inter.response.send_message("Attach at least one CSV file.", ephemeral=True)
+            return
+        lines = []
+        for source, att in (("module", modules), ("ship", ships)):
+            if att is None:
+                continue
+            try:
+                count = m.load_doctrine(source, (await att.read()).decode("utf-8-sig"))
+                lines.append(f"{att.filename}: {count} {source} types loaded")
+            except (ValueError, UnicodeDecodeError) as e:
+                lines.append(f"{att.filename}: not loaded ({e}), old list kept")
+        lines.append(f"Doctrine list now: {m.store.doctrine_counts()}")
+        await inter.response.send_message("\n".join(lines), ephemeral=True)
 
     return group

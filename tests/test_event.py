@@ -425,3 +425,11 @@ def test_market_configured_scores_without_jita_prices():
     m.store.set_doctrine("module", [(2961, "1400mm Howitzer Artillery II")])
     standings, stale, _ = asyncio.run(m.compute())
     assert stale == {"pve"} and standings["market"][0].points == 10
+
+
+def test_load_doctrine_and_configured():
+    m = _manager()
+    assert not m.market_configured()
+    assert m.load_doctrine("module", MODULES_CSV) == 2
+    m.store.set("event_market_station", "1")
+    assert m.market_configured()
