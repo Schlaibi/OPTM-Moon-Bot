@@ -5,7 +5,7 @@ import hashlib
 import random
 from dataclasses import dataclass
 from typing import Callable
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 UTC = timezone.utc
 
@@ -275,3 +275,137 @@ def draw(tickets: list[Ticket], prizes: list[str], seed: str,
         result.append((prize, winner))
         pool = [t for t in pool if t.player_id != winner]
     return result
+
+
+# ---------------------------------------------------------------- market (phase 3)
+
+SMALL_HULL_GROUPS = {25, 324, 420, 541, 830, 831, 834, 893, 1022, 1283, 1305, 1527, 1534}
+T1_CRUISER_GROUPS = {26, 419, 1201}
+SPECIAL_META_GROUPS = {2, 3, 4}  # Tech II, Storyline, Faction
+CAT_SHIP, CAT_MODULE, CAT_CHARGE, CAT_DRONE = 6, 7, 8, 18
+
+
+def item_weight(category_id: int, group_id: int, meta_group_id: int | None) -> float:
+    """Points per unit sold/listed: module 1, drone 0.5, ammo 1 per 1,000, hulls 3/5/8."""
+    if category_id == CAT_SHIP:
+        if group_id in SMALL_HULL_GROUPS:
+            return 3
+        if group_id in T1_CRUISER_GROUPS and meta_group_id not in SPECIAL_META_GROUPS:
+            return 5
+        return 8
+    return {CAT_DRONE: 0.5, CAT_CHARGE: 0.001}.get(category_id, 1)
+
+
+def price_cap(jita: float) -> float:
+    """Highest price that still counts: Jita sell + 50%, or + 250k ISK for cheap items."""
+    return max(jita * 1.5, jita + 250_000)
+
+
+def order_units(o: dict, now: datetime) -> tuple[int, int]:
+    """(units that count, units sold) for one order. Still up or sold out: everything
+    listed; cancelled or expired with a rest: only the sold part. An order SeAT still
+    shows as active but whose duration has run out counts as expired."""
+    total, remain = int(o["volume_total"]), int(o["volume_remain"])
+    sold = total - remain
+    still_up = o["state"] == "active" and \
+        o["issued"] + timedelta(days=int(o.get("duration") or 90)) > now
+    if still_up or remain == 0:
+        return total, sold
+    return sold, sold
+
+
+def _sell_at(o: dict, station: int) -> bool:
+    return not o["is_buy_order"] and int(o["location_id"]) == station
+
+
+def newly_approved(orders: list[dict], jita: dict[int, float], doctrine: set[int],
+                   station: int) -> dict[int, float]:
+    """Orders whose current price is within today's cap: order id -> price. Stored, so a
+    later Jita drop can't take the points away while the price stays the same."""
+    return {int(o["order_id"]): float(o["price"]) for o in orders
+            if _sell_at(o, station) and int(o["type_id"]) in doctrine
+            and int(o["type_id"]) in jita and float(o["price"]) <= price_cap(jita[int(o["type_id"])])}
+
+
+def score_market(data: dict, players: Players, window: Window, corp_id: int) -> list[Score]:
+    """Doctrine sell orders at the staging station, placed in the event, priced at most
+    price_cap(Jita). Sales to the player's own alts are deducted. Tiebreak: units sold."""
+    doctrine, station, jita = data["doctrine"], data["station"], data["jita"]
+    approved = data.get("approved") or {}
+    now = data.get("now") or window.end
+    per: dict[tuple[int, int], list[int]] = {}  # (player, type) -> [units, sold]
+    corp_types: set[tuple[int, int]] = set()    # (player, type) with a counted corp order
+    for o in data["orders"]:
+        pid = players.char_to_player.get(int(o["character_id"]))
+        tid = int(o["type_id"])
+        if (pid is None or not _sell_at(o, station) or tid not in doctrine
+                or not window.contains(o["issued"])):
+            continue
+        price = float(o["price"])
+        if tid in jita and price > price_cap(jita[tid]) \
+                and approved.get(int(o["order_id"])) != price:
+            continue
+        units, sold = order_units(o, now)
+        acc = per.setdefault((pid, tid), [0, 0])
+        acc[0] += units
+        acc[1] += sold
+        if o.get("is_corporation"):
+            corp_types.add((pid, tid))
+    # Own-alt buys, seen from the buyer: character_id = buyer, client_id = seller (a
+    # character, or the corp for corp orders).
+    for s in data["self_sales"]:
+        buyer = players.char_to_player.get(int(s["character_id"]))
+        client = int(s["client_id"] or 0)
+        key = (buyer, int(s["type_id"]))
+        if buyer is None or key not in per:
+            continue
+        own = players.char_to_player.get(client) == buyer if client != corp_id else key in corp_types
+        if own:
+            per[key] = [max(0, v - int(s["quantity"])) for v in per[key]]
+    totals: dict[int, list[float]] = {}
+    for (pid, tid), (units, sold) in per.items():
+        t = totals.setdefault(pid, [0.0, 0])
+        t[0] += units * item_weight(*data["types"].get(tid, (CAT_MODULE, 0, None)))
+        t[1] += sold
+    return [Score(pid, round(p, 3), s) for pid, (p, s) in totals.items()]
+
+
+def merge_prices(jita: dict[int, float], esi: dict[int, float], type_ids) -> dict[int, float]:
+    """Jita sell price per type, ESI average price where Jita has none."""
+    out = {}
+    for t in type_ids:
+        price = jita.get(t) or esi.get(t)
+        if price:
+            out[t] = price
+    return out
+
+
+CATEGORIES.append(Category("market", "Market", "💰", "pts", "event_market", score_market))
+
+
+# ---------------------------------------------------------------- PvP from zKillboard
+
+def zkill_rows(killmails: list[dict]) -> dict:
+    """ESI killmails -> the same attacker/victim rows SeAT gives (NPC attackers dropped)."""
+    attackers, victims = [], []
+    for km in killmails:
+        kid = int(km["killmail_id"])
+        when = datetime.fromisoformat(km["killmail_time"].replace("Z", "+00:00"))
+        v = km.get("victim") or {}
+        victims.append(dict(killmail_id=kid, character_id=v.get("character_id"),
+                            corporation_id=v.get("corporation_id")))
+        for a in km.get("attackers") or []:
+            if a.get("character_id"):
+                attackers.append(dict(killmail_id=kid, character_id=a["character_id"],
+                                      final_blow=bool(a.get("final_blow")), killmail_time=when))
+    return {"attackers": attackers, "victims": victims}
+
+
+def merge_pvp(seat: dict, extra: dict) -> dict:
+    """SeAT rows plus rows of killmails SeAT doesn't have (SeAT only gets a killmail when
+    one of our pilots landed the final blow; zKillboard has every kill with OPTM on it)."""
+    known = {int(r["killmail_id"]) for r in seat["attackers"]} | \
+        {int(r["killmail_id"]) for r in seat["victims"]}
+    new = lambda rows: [r for r in rows if int(r["killmail_id"]) not in known]  # noqa: E731
+    return {"attackers": list(seat["attackers"]) + new(extra["attackers"]),
+            "victims": list(seat["victims"]) + new(extra["victims"])}

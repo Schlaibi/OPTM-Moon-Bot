@@ -49,6 +49,19 @@ CREATE TABLE IF NOT EXISTS event_standings (
     frozen INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (category, player_id)
 );
+CREATE TABLE IF NOT EXISTS event_killmails (
+    killmail_id INTEGER PRIMARY KEY,
+    data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS event_approved (
+    order_id INTEGER PRIMARY KEY,
+    price REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS event_doctrine (
+    type_id INTEGER PRIMARY KEY,
+    name TEXT,
+    source TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS event_draws (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     drawn_at TEXT NOT NULL,
@@ -245,3 +258,35 @@ class Store:
         row = self.db.execute("SELECT drawn_at, seed, tickets, results FROM event_draws "
                               "ORDER BY id DESC LIMIT 1").fetchone()
         return dict(zip(("drawn_at", "seed", "tickets", "results"), row)) if row else None
+
+    # doctrine list (market category)
+    def set_doctrine(self, source: str, rows: list[tuple[int, str]]) -> None:
+        """Replace the list of one source ("module" or "ship")."""
+        self.db.execute("DELETE FROM event_doctrine WHERE source=?", (source,))
+        self.db.executemany("INSERT OR REPLACE INTO event_doctrine VALUES (?, ?, ?)",
+                            [(tid, name, source) for tid, name in rows])
+        self.db.commit()
+
+    def doctrine_ids(self) -> set[int]:
+        return {r[0] for r in self.db.execute("SELECT type_id FROM event_doctrine")}
+
+    def doctrine_counts(self) -> dict[str, int]:
+        return dict(self.db.execute("SELECT source, COUNT(*) FROM event_doctrine GROUP BY source"))
+
+    # market orders that passed the price cap at their current price
+    def approve_orders(self, prices: dict[int, float]) -> None:
+        self.db.executemany("INSERT OR REPLACE INTO event_approved VALUES (?, ?)", prices.items())
+        self.db.commit()
+
+    def approved_prices(self) -> dict[int, float]:
+        return dict(self.db.execute("SELECT order_id, price FROM event_approved"))
+
+    # killmails fetched from ESI for zKillboard kills (each fetched once)
+    def save_killmail(self, killmail_id: int, data: dict) -> None:
+        self.db.execute("INSERT OR REPLACE INTO event_killmails VALUES (?, ?)",
+                        (killmail_id, json.dumps(data)))
+        self.db.commit()
+
+    def cached_killmails(self) -> dict[int, dict]:
+        return {kid: json.loads(raw) for kid, raw in
+                self.db.execute("SELECT killmail_id, data FROM event_killmails")}

@@ -3,6 +3,7 @@ up to date, freezes the standings and runs the raffle draw."""
 from __future__ import annotations
 
 import asyncio
+import csv
 import json
 import logging
 import secrets
@@ -12,6 +13,7 @@ import discord
 from discord import app_commands
 
 from . import event as E
+from .doctrine import parse_modules_csv, parse_ships_csv
 from .event_messages import build_category, build_draw, build_header, build_results
 from .store import Store
 
@@ -19,6 +21,8 @@ log = logging.getLogger("moonbot.event")
 
 K_CHANNEL, K_START, K_END = "event_channel", "event_start", "event_end"
 K_NEWBROS, K_LAST, K_PLAYERS = "newbro_tickets", "event_last_refresh", "event_players"
+K_STATION = "event_market_station"
+MARKET_NOTE = "Not set up yet (/event market, /event doctrine)"
 NO_DB = "The event needs SEAT_DB_HOST (read access to SeAT's database)."
 
 
@@ -63,6 +67,73 @@ class EventManager:
         self.store.set(K_LAST, None)
         return True
 
+    def load_doctrine(self, source: str, text: str) -> int:
+        """Parse one seeding-tool export ("module" or "ship") and replace that list.
+        Raises ValueError for a file in the wrong format; the stored list stays."""
+        try:
+            rows = (parse_modules_csv if source == "module" else parse_ships_csv)(text)
+        except csv.Error as e:
+            raise ValueError(f"unreadable CSV: {e}") from e
+        if not rows:
+            raise ValueError("no type ids found")
+        self.store.set_doctrine(source, rows)
+        return len(rows)
+
+    def market_configured(self) -> bool:
+        return bool(self.store.get(K_STATION)) and bool(self.store.doctrine_ids())
+
+    async def event_pvp(self, char_ids, window: E.Window) -> dict:
+        """SeAT killmails plus every OPTM kill from zKillboard (full killmails from ESI,
+        cached in SQLite so each one is fetched once). zKillboard down -> cache only."""
+        seat = await self.seatdb.event_pvp(char_ids, window)
+        cache = self.store.cached_killmails()
+        zkill = getattr(self.bot, "zkill", None) if self.bot else None
+        if zkill is not None:
+            try:
+                refs = await zkill.kill_refs(self.corp_id, window)
+                for kid, _, full in refs:
+                    if full is not None and kid not in cache:
+                        self.store.save_killmail(kid, full)
+                        cache[kid] = full
+                missing = {k: h for k, h, _ in refs if k not in cache}.items()
+                sem = asyncio.Semaphore(10)
+
+                async def fetch(kid, khash):
+                    async with sem:
+                        try:
+                            km = await self.bot.esi.killmail(kid, khash)
+                        except Exception as e:
+                            log.warning("Killmail %s not loaded from ESI (%s)", kid, e)
+                            return
+                    self.store.save_killmail(kid, km)
+                    cache[kid] = km
+
+                await asyncio.gather(*(fetch(k, h) for k, h in missing))
+                log.info("zKillboard: %d kills, %d new killmails loaded", len(refs), len(missing))
+            except Exception as e:
+                log.warning("zKillboard not reachable, PvP uses cached killmails (%s)", e)
+        return E.merge_pvp(seat, E.zkill_rows(list(cache.values())))
+
+    async def event_market(self, char_ids, window: E.Window) -> dict:
+        """Everything score_market needs: orders, own-alt sales, item types, prices."""
+        station = int(self.store.get(K_STATION))
+        doctrine = self.store.doctrine_ids()
+        jita: dict[int, float] = {}
+        try:
+            jita = await self.bot.esi.jita_prices(doctrine)
+        except Exception as e:
+            log.warning("Fuzzwork Jita prices failed, using ESI averages (%s)", e)
+        esi = await self.bot.get_prices() if self.bot else {}
+        prices = E.merge_prices(jita, esi, doctrine)
+        orders = await self.seatdb.event_orders(char_ids, station)
+        self.store.approve_orders(E.newly_approved(orders, prices, doctrine, station))
+        return {"orders": orders,
+                "self_sales": await self.seatdb.event_self_sales(char_ids, station, window,
+                                                                 self.corp_id),
+                "types": await self.seatdb.type_info(doctrine),
+                "jita": prices, "approved": self.store.approved_prices(), "now": _now(),
+                "station": station, "doctrine": doctrine}
+
     def last_refresh(self) -> datetime | None:
         v = self.store.get(K_LAST)
         return datetime.fromisoformat(v) if v else None
@@ -81,8 +152,11 @@ class EventManager:
         standings: dict[str, list[E.Standing]] = {}
         stale: set[str] = set()
         for cat in E.CATEGORIES:
+            if cat.key == "market" and not self.market_configured():
+                continue
             try:
-                data = await getattr(self.seatdb, cat.fetch)(char_ids, window)
+                source = self if hasattr(self, cat.fetch) else self.seatdb
+                data = await getattr(source, cat.fetch)(char_ids, window)
                 scores = cat.score(data, players, window, self.corp_id)
                 standings[cat.key] = E.rank(scores, players.names, players.newbros)
             except Exception:
@@ -149,8 +223,9 @@ class EventManager:
         embeds = {"header": build_header(self.window(), int(self.store.get(K_PLAYERS, "0")),
                                          updated, frozen)}
         for cat in E.CATEGORIES:
+            note = MARKET_NOTE if cat.key == "market" and not self.market_configured() else None
             embeds[cat.key] = build_category(cat, self.store.standings(cat.key), updated,
-                                             cat.key in self.stale)
+                                             cat.key in self.stale, note)
         existing = self.store.event_messages()
         for key, embed in embeds.items():
             await self._upsert(ch, key, existing.get(key), discord.Embed.from_dict(embed))
@@ -215,6 +290,8 @@ def build_event_commands(m: EventManager) -> app_commands.Group:
             async with m.bot.lock:
                 if m.store.standings_frozen():
                     await m.post()
+                    done = ("Standings are frozen (the event window has ended), so nothing was "
+                            "recomputed. To start over, set a new window with /event window.")
                 else:
                     await m.refresh(_now(), allow_freeze=False)
         except Exception as e:
@@ -314,5 +391,49 @@ def build_event_commands(m: EventManager) -> app_commands.Group:
                 await inter.followup.send(
                     f"Posting the draw failed ({e}). The result is saved; check before drawing again.",
                     ephemeral=True)
+
+    @group.command(name="market", description="Choose the staging Keepstar for the market category")
+    @app_commands.describe(station="Start typing the name; empty shows all Keepstars")
+    async def market(inter: discord.Interaction, station: str):
+        if await no_db(inter):
+            return
+        if not station.isdigit():
+            await inter.response.send_message("Pick the structure from the list.", ephemeral=True)
+            return
+        m.store.set(K_STATION, station)
+        await inter.response.send_message(
+            f"Market station set. Doctrine list: {m.store.doctrine_counts() or 'not loaded yet'}.",
+            ephemeral=True)
+
+    @market.autocomplete("station")
+    async def market_autocomplete(inter: discord.Interaction, current: str):
+        if m.seatdb is None:
+            return []
+        try:
+            rows = await m.seatdb.keepstars(current)
+        except Exception:
+            log.exception("Keepstar lookup failed")
+            return []
+        return [app_commands.Choice(name=name[:100], value=str(sid)) for sid, name in rows]
+
+    @group.command(name="doctrine", description="Load the doctrine lists (seeding tool CSV exports)")
+    @app_commands.describe(modules="Module export (type_id column)",
+                           ships="Ship export (one row per fit)")
+    async def doctrine(inter: discord.Interaction, modules: discord.Attachment | None = None,
+                       ships: discord.Attachment | None = None):
+        if modules is None and ships is None:
+            await inter.response.send_message("Attach at least one CSV file.", ephemeral=True)
+            return
+        lines = []
+        for source, att in (("module", modules), ("ship", ships)):
+            if att is None:
+                continue
+            try:
+                count = m.load_doctrine(source, (await att.read()).decode("utf-8-sig"))
+                lines.append(f"{att.filename}: {count} {source} types loaded")
+            except (ValueError, UnicodeDecodeError) as e:
+                lines.append(f"{att.filename}: not loaded ({e}), old list kept")
+        lines.append(f"Doctrine list now: {m.store.doctrine_counts()}")
+        await inter.response.send_message("\n".join(lines), ephemeral=True)
 
     return group
