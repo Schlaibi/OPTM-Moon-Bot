@@ -49,6 +49,10 @@ CREATE TABLE IF NOT EXISTS event_standings (
     frozen INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (category, player_id)
 );
+CREATE TABLE IF NOT EXISTS event_approved (
+    order_id INTEGER PRIMARY KEY,
+    price REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS event_doctrine (
     type_id INTEGER PRIMARY KEY,
     name TEXT,
@@ -264,3 +268,11 @@ class Store:
 
     def doctrine_counts(self) -> dict[str, int]:
         return dict(self.db.execute("SELECT source, COUNT(*) FROM event_doctrine GROUP BY source"))
+
+    # market orders that passed the price cap at their current price
+    def approve_orders(self, prices: dict[int, float]) -> None:
+        self.db.executemany("INSERT OR REPLACE INTO event_approved VALUES (?, ?)", prices.items())
+        self.db.commit()
+
+    def approved_prices(self) -> dict[int, float]:
+        return dict(self.db.execute("SELECT order_id, price FROM event_approved"))

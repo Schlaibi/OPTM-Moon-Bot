@@ -311,14 +311,16 @@ def test_price_cap():
 
 
 def _order(oid, type_id=2961, price=100.0, total=10, remain=10, state="active",
-           char=10, loc=1, buy=0, day=3):
+           char=10, loc=1, buy=0, day=3, duration=90, corp=0):
     return dict(character_id=char, order_id=oid, type_id=type_id, location_id=loc,
                 is_buy_order=buy, price=price, volume_total=total, volume_remain=remain,
-                issued=datetime(2026, 12, day, tzinfo=UTC), state=state)
+                issued=datetime(2026, 12, day, tzinfo=UTC), state=state, duration=duration,
+                is_corporation=corp)
 
 
-def _market(orders, self_sales=(), jita=None):
+def _market(orders, self_sales=(), jita=None, approved=None, now=None):
     return {"orders": orders, "self_sales": list(self_sales), "station": 1,
+            "approved": approved or {}, "now": now or datetime(2026, 12, 10, tzinfo=UTC),
             "doctrine": {2961, 582, 2488},
             "types": {2961: (7, 55, 2), 582: (6, 25, 1), 2488: (8, 85, 1)},
             "jita": jita or {2961: 100.0, 582: 100.0, 2488: 1.0}}
@@ -353,8 +355,9 @@ def test_market_own_alt_sales_deducted_and_floored():
     from moonbot.event import score_market
     p = build_players([prow(1, 10, 10, CORP, "M"), prow(1, 11, 10, CORP, "M"),
                        prow(2, 20, 20, CORP, "X")], CORP)
-    sales = [dict(character_id=10, client_id=11, type_id=2961, quantity=50),   # own alt
-             dict(character_id=10, client_id=20, type_id=2961, quantity=3)]    # other player
+    # buyer-side rows: character_id = buyer, client_id = seller
+    sales = [dict(character_id=11, client_id=10, type_id=2961, quantity=50),   # own alt bought
+             dict(character_id=20, client_id=10, type_id=2961, quantity=3)]    # other player
     s = score_market(_market([_order(1, total=10, remain=4, state="cancelled")], sales),
                      p, DEFAULT_WINDOW, CORP)
     assert s in ([], [Score(1, 0, 0)])
@@ -412,7 +415,7 @@ class MarketDb(FakeDb):
     async def event_orders(self, ids, station):
         return [_order(1, total=10, remain=10)]
 
-    async def event_self_sales(self, ids, station, w):
+    async def event_self_sales(self, ids, station, w, corp_id):
         return []
 
     async def type_info(self, ids):
@@ -433,3 +436,75 @@ def test_load_doctrine_and_configured():
     assert m.load_doctrine("module", MODULES_CSV) == 2
     m.store.set("event_market_station", "1")
     assert m.market_configured()
+
+
+def test_market_active_order_past_expiry_counts_only_sold():
+    from moonbot.event import score_market
+    p = build_players([prow(1, 10, 10, CORP, "M")], CORP)
+    o = _order(1, total=10, remain=7, day=3, duration=1)   # expired 4 Dec, SeAT still says active
+    s = score_market(_market([o], now=datetime(2026, 12, 10, tzinfo=UTC)), p, DEFAULT_WINDOW, CORP)
+    assert s == [Score(1, 3, 3)]
+
+
+def test_market_corp_order_bought_by_own_alt_is_deducted():
+    from moonbot.event import score_market
+    p = build_players([prow(1, 10, 10, CORP, "M"), prow(1, 11, 10, CORP, "M")], CORP)
+    o = _order(1, total=10, remain=0, state="expired", corp=1)
+    buys = [dict(character_id=11, client_id=CORP, type_id=2961, quantity=4)]
+    s = score_market(_market([o], buys), p, DEFAULT_WINDOW, CORP)
+    assert s == [Score(1, 6, 6)]
+
+
+def test_market_approved_price_survives_jita_drop():
+    from moonbot.event import newly_approved, score_market
+    p = build_players([prow(1, 10, 10, CORP, "M")], CORP)
+    o = _order(1, price=14_000_000)
+    assert newly_approved([o], {2961: 10_000_000.0}, {2961}, 1) == {1: 14_000_000}
+    data = _market([o], jita={2961: 8_000_000.0})                  # cap now 12M
+    assert score_market(data, p, DEFAULT_WINDOW, CORP) in ([], [Score(1, 0, 0)])
+    data = _market([o], jita={2961: 8_000_000.0}, approved={1: 14_000_000.0})
+    assert score_market(data, p, DEFAULT_WINDOW, CORP) == [Score(1, 10, 0)]
+    o2 = dict(o, price=15_000_000)                                  # repriced above cap
+    data = _market([o2], jita={2961: 8_000_000.0}, approved={1: 14_000_000.0})
+    assert score_market(data, p, DEFAULT_WINDOW, CORP) in ([], [Score(1, 0, 0)])
+
+
+class _Cur:
+    def __init__(self, value):
+        self.value = value
+
+    def execute(self, sql):
+        self.sql = sql
+
+    def fetchone(self):
+        return (self.value,)
+
+
+def test_verify_read_only_refuses_writable_session():
+    import pytest
+    from moonbot.clients import verify_read_only
+    verify_read_only(_Cur(1))
+    with pytest.raises(RuntimeError):
+        verify_read_only(_Cur(0))
+
+
+def test_keepstar_query_shape():
+    from moonbot.clients import keepstar_query
+    sql, args = keepstar_query("")
+    assert "type_id = 35834" in sql and "LIKE" not in sql and args == []
+    sql, args = keepstar_query("Jita")
+    assert "LIKE" in sql and "(type_id = 35834) DESC" in sql and args == ["%Jita%"]
+
+
+def test_ships_parser_rejects_module_export():
+    import pytest
+    from moonbot.doctrine import parse_ships_csv
+    with pytest.raises(ValueError):
+        parse_ships_csv(MODULES_CSV)
+
+
+def test_load_doctrine_turns_csv_errors_into_value_error():
+    import pytest
+    m = _manager()
+    with pytest.raises(ValueError):
+        m.load_doctrine("module", "type_id,type_name\n1," + '"' + "x" * 200_000 + '"\n')

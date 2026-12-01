@@ -3,6 +3,7 @@ up to date, freezes the standings and runs the raffle draw."""
 from __future__ import annotations
 
 import asyncio
+import csv
 import json
 import logging
 import secrets
@@ -69,7 +70,10 @@ class EventManager:
     def load_doctrine(self, source: str, text: str) -> int:
         """Parse one seeding-tool export ("module" or "ship") and replace that list.
         Raises ValueError for a file in the wrong format; the stored list stays."""
-        rows = (parse_modules_csv if source == "module" else parse_ships_csv)(text)
+        try:
+            rows = (parse_modules_csv if source == "module" else parse_ships_csv)(text)
+        except csv.Error as e:
+            raise ValueError(f"unreadable CSV: {e}") from e
         if not rows:
             raise ValueError("no type ids found")
         self.store.set_doctrine(source, rows)
@@ -88,10 +92,14 @@ class EventManager:
         except Exception as e:
             log.warning("Fuzzwork Jita prices failed, using ESI averages (%s)", e)
         esi = await self.bot.get_prices() if self.bot else {}
-        return {"orders": await self.seatdb.event_orders(char_ids, station),
-                "self_sales": await self.seatdb.event_self_sales(char_ids, station, window),
+        prices = E.merge_prices(jita, esi, doctrine)
+        orders = await self.seatdb.event_orders(char_ids, station)
+        self.store.approve_orders(E.newly_approved(orders, prices, doctrine, station))
+        return {"orders": orders,
+                "self_sales": await self.seatdb.event_self_sales(char_ids, station, window,
+                                                                 self.corp_id),
                 "types": await self.seatdb.type_info(doctrine),
-                "jita": E.merge_prices(jita, esi, doctrine),
+                "jita": prices, "approved": self.store.approved_prices(), "now": _now(),
                 "station": station, "doctrine": doctrine}
 
     def last_refresh(self) -> datetime | None:
@@ -351,7 +359,7 @@ def build_event_commands(m: EventManager) -> app_commands.Group:
                     ephemeral=True)
 
     @group.command(name="market", description="Choose the staging Keepstar for the market category")
-    @app_commands.describe(station="Structure SeAT knows (Keepstars are listed first)")
+    @app_commands.describe(station="Start typing the name; empty shows all Keepstars")
     async def market(inter: discord.Interaction, station: str):
         if await no_db(inter):
             return

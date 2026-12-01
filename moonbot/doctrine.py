@@ -37,8 +37,11 @@ def parse_modules_csv(text: str) -> list[tuple[int, str]]:
 
 def parse_ships_csv(text: str) -> list[tuple[int, str]]:
     """Ship export: one row per fit; the hull's type id is in `image_url`."""
+    rows = _rows(text, "image_url")
+    if rows and "type_id" in rows[0]:
+        raise ValueError("this is the module export, not the ship export")
     out = []
-    for r in _rows(text, "image_url"):
+    for r in rows:
         m = _TYPE_IN_URL.search(r.get("image_url") or "")
         if m:
             out.append((int(m.group(1)), (r.get("type_name") or "").strip()))

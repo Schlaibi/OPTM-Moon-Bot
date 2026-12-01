@@ -5,7 +5,7 @@ import hashlib
 import random
 from dataclasses import dataclass
 from typing import Callable
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 UTC = timezone.utc
 
@@ -301,40 +301,67 @@ def price_cap(jita: float) -> float:
     return max(jita * 1.5, jita + 250_000)
 
 
-def order_units(o: dict) -> tuple[int, int]:
+def order_units(o: dict, now: datetime) -> tuple[int, int]:
     """(units that count, units sold) for one order. Still up or sold out: everything
-    listed; cancelled or expired with a rest: only the sold part."""
+    listed; cancelled or expired with a rest: only the sold part. An order SeAT still
+    shows as active but whose duration has run out counts as expired."""
     total, remain = int(o["volume_total"]), int(o["volume_remain"])
     sold = total - remain
-    if o["state"] == "active" or remain == 0:
+    still_up = o["state"] == "active" and \
+        o["issued"] + timedelta(days=int(o.get("duration") or 90)) > now
+    if still_up or remain == 0:
         return total, sold
     return sold, sold
+
+
+def _sell_at(o: dict, station: int) -> bool:
+    return not o["is_buy_order"] and int(o["location_id"]) == station
+
+
+def newly_approved(orders: list[dict], jita: dict[int, float], doctrine: set[int],
+                   station: int) -> dict[int, float]:
+    """Orders whose current price is within today's cap: order id -> price. Stored, so a
+    later Jita drop can't take the points away while the price stays the same."""
+    return {int(o["order_id"]): float(o["price"]) for o in orders
+            if _sell_at(o, station) and int(o["type_id"]) in doctrine
+            and int(o["type_id"]) in jita and float(o["price"]) <= price_cap(jita[int(o["type_id"])])}
 
 
 def score_market(data: dict, players: Players, window: Window, corp_id: int) -> list[Score]:
     """Doctrine sell orders at the staging station, placed in the event, priced at most
     price_cap(Jita). Sales to the player's own alts are deducted. Tiebreak: units sold."""
     doctrine, station, jita = data["doctrine"], data["station"], data["jita"]
+    approved = data.get("approved") or {}
+    now = data.get("now") or window.end
     per: dict[tuple[int, int], list[int]] = {}  # (player, type) -> [units, sold]
+    corp_types: set[tuple[int, int]] = set()    # (player, type) with a counted corp order
     for o in data["orders"]:
         pid = players.char_to_player.get(int(o["character_id"]))
         tid = int(o["type_id"])
-        if (pid is None or o["is_buy_order"] or int(o["location_id"]) != station
-                or tid not in doctrine or not window.contains(o["issued"])):
+        if (pid is None or not _sell_at(o, station) or tid not in doctrine
+                or not window.contains(o["issued"])):
             continue
-        if tid in jita and float(o["price"]) > price_cap(jita[tid]):
+        price = float(o["price"])
+        if tid in jita and price > price_cap(jita[tid]) \
+                and approved.get(int(o["order_id"])) != price:
             continue
-        units, sold = order_units(o)
+        units, sold = order_units(o, now)
         acc = per.setdefault((pid, tid), [0, 0])
         acc[0] += units
         acc[1] += sold
+        if o.get("is_corporation"):
+            corp_types.add((pid, tid))
+    # Own-alt buys, seen from the buyer: character_id = buyer, client_id = seller (a
+    # character, or the corp for corp orders).
     for s in data["self_sales"]:
-        seller = players.char_to_player.get(int(s["character_id"]))
-        buyer = players.char_to_player.get(int(s["client_id"] or 0))
-        key = (seller, int(s["type_id"]))
-        if seller is None or seller != buyer or key not in per:
+        buyer = players.char_to_player.get(int(s["character_id"]))
+        client = int(s["client_id"] or 0)
+        key = (buyer, int(s["type_id"]))
+        if buyer is None or key not in per:
             continue
-        per[key] = [max(0, v - int(s["quantity"])) for v in per[key]]
+        own = players.char_to_player.get(client) == buyer if client != corp_id else key in corp_types
+        if own:
+            per[key] = [max(0, v - int(s["quantity"])) for v in per[key]]
     totals: dict[int, list[float]] = {}
     for (pid, tid), (units, sold) in per.items():
         t = totals.setdefault(pid, [0.0, 0])

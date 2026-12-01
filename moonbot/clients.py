@@ -33,6 +33,30 @@ def parse_fuzzwork(raw: dict) -> dict[int, float]:
     return out
 
 
+def verify_read_only(cur) -> None:
+    """Refuse to work on a session that is not read-only (the DB user can write)."""
+    row = None
+    for var in ("transaction_read_only", "tx_read_only"):
+        try:
+            cur.execute(f"SELECT @@session.{var}")
+            row = cur.fetchone()
+            break
+        except Exception:
+            continue
+    value = next(iter(row.values())) if isinstance(row, dict) else (row[0] if row else None)
+    if value is None or int(value) != 1:
+        raise RuntimeError("SeAT DB session is not read-only; refusing to run queries")
+
+
+def keepstar_query(query: str) -> tuple[str, list]:
+    """SQL for the station picker: all Keepstars, or name matches with Keepstars first."""
+    base = "SELECT structure_id, name FROM universe_structures "
+    if not query.strip():
+        return base + "WHERE type_id = 35834 ORDER BY name LIMIT 25", []
+    return (base + "WHERE name LIKE %s ORDER BY (type_id = 35834) DESC, name LIMIT 25",
+            [f"%{query.strip()}%"])
+
+
 def _ph(n: int) -> str:
     return ",".join(["%s"] * n)
 
@@ -140,6 +164,7 @@ class SeatDb:
         conn = pymysql.connect(**self.params, cursorclass=pymysql.cursors.DictCursor)
         try:
             with conn.cursor() as cur:
+                verify_read_only(cur)
                 cur.execute(sql, args)
                 return list(cur.fetchall())
         finally:
@@ -153,6 +178,7 @@ class SeatDb:
         conn = pymysql.connect(**self.params, cursorclass=pymysql.cursors.DictCursor)
         try:
             with conn.cursor() as cur:
+                verify_read_only(cur)
                 cur.execute(sql, args)
                 return list(cur.fetchall())
         finally:
@@ -273,20 +299,23 @@ class SeatDb:
             return []
         return await self._rows(
             "SELECT character_id, order_id, type_id, location_id, is_buy_order, price, "
-            "volume_total, volume_remain, issued, state FROM character_orders "
+            "volume_total, volume_remain, issued, state, duration, is_corporation "
+            "FROM character_orders "
             f"WHERE character_id IN ({_ph(len(char_ids))}) AND location_id = %s "
             "AND (is_buy_order = 0 OR is_buy_order IS NULL)", [*char_ids, station])
 
-    async def event_self_sales(self, char_ids, station: int, window) -> list[dict]:
-        """Market sales at the station where the buyer is also a registered character."""
+    async def event_self_sales(self, char_ids, station: int, window, corp_id: int) -> list[dict]:
+        """Purchases at the station by registered characters from a registered character
+        or from the corp (corp orders), seen from the buyer: character_id = buyer,
+        client_id = seller."""
         if not char_ids:
             return []
         ph = _ph(len(char_ids))
         return await self._rows(
             "SELECT character_id, client_id, type_id, quantity FROM character_wallet_transactions "
-            f"WHERE character_id IN ({ph}) AND client_id IN ({ph}) AND is_buy = 0 "
-            "AND location_id = %s AND date >= %s AND date < %s",
-            [*char_ids, *char_ids, station, _sqlts(window.start), _sqlts(window.end)])
+            f"WHERE character_id IN ({ph}) AND (client_id IN ({ph}) OR client_id = %s) "
+            "AND is_buy = 1 AND location_id = %s AND date >= %s AND date < %s",
+            [*char_ids, *char_ids, corp_id, station, _sqlts(window.start), _sqlts(window.end)])
 
     async def type_info(self, type_ids) -> dict[int, tuple[int, int, int | None]]:
         """type id -> (category id, group id, meta group id or None) from SeAT's SDE copy."""
@@ -309,10 +338,8 @@ class SeatDb:
 
     async def keepstars(self, query: str) -> list[tuple[int, str]]:
         """Structures SeAT knows for the station picker: Keepstars, or names matching."""
-        rows = await self._rows(
-            "SELECT structure_id, name FROM universe_structures "
-            "WHERE type_id = 35834 OR name LIKE %s ORDER BY name LIMIT 25", [f"%{query}%"])
-        return [(int(r["structure_id"]), r["name"]) for r in rows]
+        rows = await self._rows(*keepstar_query(query))
+        return [(int(r["structure_id"]), r["name"] or str(r["structure_id"])) for r in rows]
 
 
 class EsiClient:
