@@ -39,7 +39,8 @@ def build_header(window: Window, players: int, updated: datetime | None, frozen:
     return out
 
 
-def build_category(cat: Category, rows: list[Standing], updated: datetime | None, stale: bool) -> dict:
+def build_category(cat: Category, rows: list[Standing], updated: datetime | None, stale: bool,
+                   note: str | None = None) -> dict:
     lines: list[str] = []
     shown = rows[:TOP_SHOWN]
     for i, s in enumerate(shown):
@@ -51,7 +52,7 @@ def build_category(cat: Category, rows: list[Standing], updated: datetime | None
         if s.rank <= RAFFLE_TOP and nxt is not None and nxt.rank > RAFFLE_TOP:
             lines.append("──── raffle cut-off ────")
     out = {"title": f"{cat.emoji} {cat.title}",
-           "description": "\n".join(lines) if lines else "No activity yet",
+           "description": "\n".join(lines) if lines else (note or "No activity yet"),
            "color": RED if stale else GREEN}
     footer = "⚠️ SeAT query failed, showing last update" if stale else f"{len(rows)} players with points"
     out["footer"] = {"text": footer}

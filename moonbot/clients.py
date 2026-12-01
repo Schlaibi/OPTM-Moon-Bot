@@ -21,6 +21,18 @@ def _utc(v):
     return v
 
 
+def parse_fuzzwork(raw: dict) -> dict[int, float]:
+    out = {}
+    for tid, entry in (raw or {}).items():
+        try:
+            price = float(((entry or {}).get("sell") or {}).get("percentile") or 0)
+        except (TypeError, ValueError):
+            continue
+        if price > 0:
+            out[int(tid)] = price
+    return out
+
+
 def _ph(n: int) -> str:
     return ",".join(["%s"] * n)
 
@@ -32,6 +44,8 @@ log = logging.getLogger(__name__)
 
 USER_AGENT = "MoonBot/1.0"
 ESI_BASE = "https://esi.evetech.net/latest"
+FUZZWORK = "https://market.fuzzwork.co.uk/aggregates/"
+JITA_REGION = 10000002
 MAX_PAGES = 100
 
 
@@ -252,10 +266,70 @@ class SeatDb:
         return await self._rows(part.format(t="character_industry_jobs") + " UNION ALL "
                                 + part.format(t="corporation_industry_jobs"), args + args)
 
+    async def event_orders(self, char_ids, station: int) -> list[dict]:
+        """Sell orders of these characters at the station (window/type filters are applied
+        by the scoring)."""
+        if not char_ids:
+            return []
+        return await self._rows(
+            "SELECT character_id, order_id, type_id, location_id, is_buy_order, price, "
+            "volume_total, volume_remain, issued, state FROM character_orders "
+            f"WHERE character_id IN ({_ph(len(char_ids))}) AND location_id = %s "
+            "AND (is_buy_order = 0 OR is_buy_order IS NULL)", [*char_ids, station])
+
+    async def event_self_sales(self, char_ids, station: int, window) -> list[dict]:
+        """Market sales at the station where the buyer is also a registered character."""
+        if not char_ids:
+            return []
+        ph = _ph(len(char_ids))
+        return await self._rows(
+            "SELECT character_id, client_id, type_id, quantity FROM character_wallet_transactions "
+            f"WHERE character_id IN ({ph}) AND client_id IN ({ph}) AND is_buy = 0 "
+            "AND location_id = %s AND date >= %s AND date < %s",
+            [*char_ids, *char_ids, station, _sqlts(window.start), _sqlts(window.end)])
+
+    async def type_info(self, type_ids) -> dict[int, tuple[int, int, int | None]]:
+        """type id -> (category id, group id, meta group id or None) from SeAT's SDE copy."""
+        ids = sorted(set(type_ids))
+        if not ids:
+            return {}
+        base = ("SELECT t.typeID AS tid, g.categoryID AS cat, t.groupID AS grp{meta} "
+                "FROM invTypes t JOIN invGroups g ON g.groupID = t.groupID{join} "
+                f"WHERE t.typeID IN ({_ph(len(ids))})")
+        try:
+            rows = await self._rows(base.format(
+                meta=", m.metaGroupID AS meta",
+                join=" LEFT JOIN invMetaTypes m ON m.typeID = t.typeID"), ids)
+        except Exception as e:
+            log.info("invMetaTypes not readable, all cruisers count as T1 (%s)", e)
+            rows = await self._rows(base.format(meta="", join=""), ids)
+        return {int(r["tid"]): (int(r["cat"]), int(r["grp"]),
+                                int(r["meta"]) if r.get("meta") is not None else None)
+                for r in rows}
+
+    async def keepstars(self, query: str) -> list[tuple[int, str]]:
+        """Structures SeAT knows for the station picker: Keepstars, or names matching."""
+        rows = await self._rows(
+            "SELECT structure_id, name FROM universe_structures "
+            "WHERE type_id = 35834 OR name LIKE %s ORDER BY name LIMIT 25", [f"%{query}%"])
+        return [(int(r["structure_id"]), r["name"]) for r in rows]
+
 
 class EsiClient:
     def __init__(self, session: aiohttp.ClientSession):
         self.s = session
+
+    async def jita_prices(self, type_ids) -> dict[int, float]:
+        """Jita sell prices (5th percentile) from Fuzzwork's public market aggregates."""
+        ids = sorted(set(type_ids))
+        out: dict[int, float] = {}
+        for i in range(0, len(ids), 200):
+            chunk = ",".join(str(t) for t in ids[i:i + 200])
+            async with self.s.get(FUZZWORK, params={"region": JITA_REGION, "types": chunk},
+                                  headers={"User-Agent": USER_AGENT}) as r:
+                r.raise_for_status()
+                out.update(parse_fuzzwork(await r.json(content_type=None)))
+        return out
 
     async def type_ids(self, names: list[str]) -> dict[str, int]:
         """Resolve item names (e.g. 'Sylvite') to type ids. Keys are lower-cased names."""

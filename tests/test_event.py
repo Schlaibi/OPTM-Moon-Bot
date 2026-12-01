@@ -382,3 +382,46 @@ def test_parse_doctrine_rejects_wrong_file():
     from moonbot.doctrine import parse_modules_csv
     with pytest.raises(ValueError):
         parse_modules_csv("Name,TypeID\nBantam,582\n")
+
+
+def test_merge_prices_prefers_jita():
+    from moonbot.event import merge_prices
+    assert merge_prices({1: 5.0}, {1: 9.0, 2: 7.0}, [1, 2, 3]) == {1: 5.0, 2: 7.0}
+
+
+def test_market_not_set_up_is_skipped_not_stale():
+    m = _manager()
+    standings, stale, _ = asyncio.run(m.compute())
+    assert "market" not in standings and "market" not in stale and "mining" in standings
+
+
+def test_category_embed_note_when_not_set_up():
+    from moonbot.event import CATEGORIES
+    from moonbot.event_messages import build_category
+    e = build_category(CATEGORIES[-1], [], None, stale=False, note="Not set up yet")
+    assert CATEGORIES[-1].key == "market" and e["description"] == "Not set up yet"
+
+
+def test_jita_prices_parses_fuzzwork_strings():
+    from moonbot.clients import parse_fuzzwork
+    raw = {"34": {"sell": {"percentile": "5.12"}}, "35": {"sell": {"percentile": "0"}}}
+    assert parse_fuzzwork(raw) == {34: 5.12}
+
+
+class MarketDb(FakeDb):
+    async def event_orders(self, ids, station):
+        return [_order(1, total=10, remain=10)]
+
+    async def event_self_sales(self, ids, station, w):
+        return []
+
+    async def type_info(self, ids):
+        return {2961: (7, 55, 2)}
+
+
+def test_market_configured_scores_without_jita_prices():
+    m = _manager(MarketDb())
+    m.store.set("event_market_station", "1")
+    m.store.set_doctrine("module", [(2961, "1400mm Howitzer Artillery II")])
+    standings, stale, _ = asyncio.run(m.compute())
+    assert stale == {"pve"} and standings["market"][0].points == 10

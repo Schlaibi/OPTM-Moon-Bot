@@ -19,6 +19,8 @@ log = logging.getLogger("moonbot.event")
 
 K_CHANNEL, K_START, K_END = "event_channel", "event_start", "event_end"
 K_NEWBROS, K_LAST, K_PLAYERS = "newbro_tickets", "event_last_refresh", "event_players"
+K_STATION = "event_market_station"
+MARKET_NOTE = "Not set up yet (/event market, /event doctrine)"
 NO_DB = "The event needs SEAT_DB_HOST (read access to SeAT's database)."
 
 
@@ -63,6 +65,25 @@ class EventManager:
         self.store.set(K_LAST, None)
         return True
 
+    def market_configured(self) -> bool:
+        return bool(self.store.get(K_STATION)) and bool(self.store.doctrine_ids())
+
+    async def event_market(self, char_ids, window: E.Window) -> dict:
+        """Everything score_market needs: orders, own-alt sales, item types, prices."""
+        station = int(self.store.get(K_STATION))
+        doctrine = self.store.doctrine_ids()
+        jita: dict[int, float] = {}
+        try:
+            jita = await self.bot.esi.jita_prices(doctrine)
+        except Exception as e:
+            log.warning("Fuzzwork Jita prices failed, using ESI averages (%s)", e)
+        esi = await self.bot.get_prices() if self.bot else {}
+        return {"orders": await self.seatdb.event_orders(char_ids, station),
+                "self_sales": await self.seatdb.event_self_sales(char_ids, station, window),
+                "types": await self.seatdb.type_info(doctrine),
+                "jita": E.merge_prices(jita, esi, doctrine),
+                "station": station, "doctrine": doctrine}
+
     def last_refresh(self) -> datetime | None:
         v = self.store.get(K_LAST)
         return datetime.fromisoformat(v) if v else None
@@ -81,8 +102,11 @@ class EventManager:
         standings: dict[str, list[E.Standing]] = {}
         stale: set[str] = set()
         for cat in E.CATEGORIES:
+            if cat.key == "market" and not self.market_configured():
+                continue
             try:
-                data = await getattr(self.seatdb, cat.fetch)(char_ids, window)
+                source = self if hasattr(self, cat.fetch) else self.seatdb
+                data = await getattr(source, cat.fetch)(char_ids, window)
                 scores = cat.score(data, players, window, self.corp_id)
                 standings[cat.key] = E.rank(scores, players.names, players.newbros)
             except Exception:
@@ -149,8 +173,9 @@ class EventManager:
         embeds = {"header": build_header(self.window(), int(self.store.get(K_PLAYERS, "0")),
                                          updated, frozen)}
         for cat in E.CATEGORIES:
+            note = MARKET_NOTE if cat.key == "market" and not self.market_configured() else None
             embeds[cat.key] = build_category(cat, self.store.standings(cat.key), updated,
-                                             cat.key in self.stale)
+                                             cat.key in self.stale, note)
         existing = self.store.event_messages()
         for key, embed in embeds.items():
             await self._upsert(ch, key, existing.get(key), discord.Embed.from_dict(embed))

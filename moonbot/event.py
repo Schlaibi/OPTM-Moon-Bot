@@ -341,3 +341,16 @@ def score_market(data: dict, players: Players, window: Window, corp_id: int) -> 
         t[0] += units * item_weight(*data["types"].get(tid, (CAT_MODULE, 0, None)))
         t[1] += sold
     return [Score(pid, round(p, 3), s) for pid, (p, s) in totals.items()]
+
+
+def merge_prices(jita: dict[int, float], esi: dict[int, float], type_ids) -> dict[int, float]:
+    """Jita sell price per type, ESI average price where Jita has none."""
+    out = {}
+    for t in type_ids:
+        price = jita.get(t) or esi.get(t)
+        if price:
+            out[t] = price
+    return out
+
+
+CATEGORIES.append(Category("market", "Market", "💰", "pts", "event_market", score_market))
