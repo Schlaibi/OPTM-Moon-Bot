@@ -49,6 +49,11 @@ CREATE TABLE IF NOT EXISTS event_standings (
     frozen INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (category, player_id)
 );
+CREATE TABLE IF NOT EXISTS event_doctrine (
+    type_id INTEGER PRIMARY KEY,
+    name TEXT,
+    source TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS event_draws (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     drawn_at TEXT NOT NULL,
@@ -245,3 +250,17 @@ class Store:
         row = self.db.execute("SELECT drawn_at, seed, tickets, results FROM event_draws "
                               "ORDER BY id DESC LIMIT 1").fetchone()
         return dict(zip(("drawn_at", "seed", "tickets", "results"), row)) if row else None
+
+    # doctrine list (market category)
+    def set_doctrine(self, source: str, rows: list[tuple[int, str]]) -> None:
+        """Replace the list of one source ("module" or "ship")."""
+        self.db.execute("DELETE FROM event_doctrine WHERE source=?", (source,))
+        self.db.executemany("INSERT OR REPLACE INTO event_doctrine VALUES (?, ?, ?)",
+                            [(tid, name, source) for tid, name in rows])
+        self.db.commit()
+
+    def doctrine_ids(self) -> set[int]:
+        return {r[0] for r in self.db.execute("SELECT type_id FROM event_doctrine")}
+
+    def doctrine_counts(self) -> dict[str, int]:
+        return dict(self.db.execute("SELECT source, COUNT(*) FROM event_doctrine GROUP BY source"))

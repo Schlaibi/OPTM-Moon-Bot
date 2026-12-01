@@ -84,3 +84,11 @@ def test_event_messages_and_draws():
     assert s.last_draw() is None
     s.add_draw("seed", "pve · A", '[["Big", 1]]')
     assert s.last_draw()["seed"] == "seed"
+
+
+def test_doctrine_replace_per_source():
+    s = Store(":memory:")
+    s.set_doctrine("module", [(1, "a"), (2, "b")])
+    s.set_doctrine("ship", [(3, "c")])
+    s.set_doctrine("module", [(2, "b")])
+    assert s.doctrine_ids() == {2, 3} and s.doctrine_counts() == {"module": 1, "ship": 1}

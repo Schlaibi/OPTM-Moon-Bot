@@ -358,3 +358,27 @@ def test_market_own_alt_sales_deducted_and_floored():
     s = score_market(_market([_order(1, total=10, remain=4, state="cancelled")], sales),
                      p, DEFAULT_WINDOW, CORP)
     assert s in ([], [Score(1, 0, 0)])
+
+
+MODULES_CSV = ('﻿type_id,image_url,type_name,target_pct\n'
+               '8105,https://images.evetech.net/types/8105/icon?size=32,\'Arbalest\' Heavy Missile Launcher,100\n'
+               '12068,https://images.evetech.net/types/12068/icon?size=32,"100MN Afterburner II, test",100\n'
+               ',,broken,1\n')
+SHIPS_CSV = ('﻿fit_id,image_url,type_name,target_pct\n'
+             '36,https://images.evetech.net/types/11174/icon?size=32,Keres,100\n'
+             '37,https://images.evetech.net/types/11174/icon?size=32,Keres,100\n'
+             '61,https://images.evetech.net/types/37482/icon?size=32,Stork,100\n')
+
+
+def test_parse_doctrine_csvs():
+    from moonbot.doctrine import parse_modules_csv, parse_ships_csv
+    assert parse_modules_csv(MODULES_CSV) == [(8105, "'Arbalest' Heavy Missile Launcher"),
+                                              (12068, "100MN Afterburner II, test")]
+    assert parse_ships_csv(SHIPS_CSV) == [(11174, "Keres"), (37482, "Stork")]
+
+
+def test_parse_doctrine_rejects_wrong_file():
+    import pytest
+    from moonbot.doctrine import parse_modules_csv
+    with pytest.raises(ValueError):
+        parse_modules_csv("Name,TypeID\nBantam,582\n")
