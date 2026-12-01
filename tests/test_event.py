@@ -284,3 +284,9 @@ def test_draw_is_recorded_before_announcing():
     with pytest.raises(RuntimeError):
         asyncio.run(m.run_draw(BrokenChannel(), ["Big"], "seed", pause=0))
     assert m.store.last_draw()["seed"] == "seed"
+
+
+def test_seatdb_sessions_are_read_only():
+    from moonbot.clients import SeatDb
+    db = SeatDb("h", 3306, "seat", "u", "p")
+    assert db.params["init_command"] == "SET SESSION TRANSACTION READ ONLY"

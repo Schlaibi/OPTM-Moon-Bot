@@ -109,7 +109,10 @@ class SeatDb:
     def __init__(self, host: str, port: int, database: str, user: str, password: str):
         self.params = dict(host=host, port=port, database=database, user=user,
                            password=password, charset="utf8mb4", connect_timeout=10,
-                           read_timeout=60, autocommit=True)
+                           read_timeout=60, autocommit=True,
+                           # The DB user is SeAT's own (with write rights): make every
+                           # session read-only so MariaDB refuses any write.
+                           init_command="SET SESSION TRANSACTION READ ONLY")
 
     def _query(self, character_ids: list[int], since: datetime | None) -> list[dict]:
         import pymysql  # optional dependency, only needed with SEAT_DB_HOST
