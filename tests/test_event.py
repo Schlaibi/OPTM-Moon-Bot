@@ -290,3 +290,21 @@ def test_seatdb_sessions_are_read_only():
     from moonbot.clients import SeatDb
     db = SeatDb("h", 3306, "seat", "u", "p")
     assert db.params["init_command"] == "SET SESSION TRANSACTION READ ONLY"
+
+
+def test_item_weight_by_category_and_hull():
+    from moonbot.event import item_weight
+    assert item_weight(6, 25, None) == 3          # Kestrel
+    assert item_weight(6, 324, 2) == 3            # Jaguar (T2 frigate)
+    assert item_weight(6, 26, 1) == 5             # Osprey
+    assert item_weight(6, 26, None) == 5          # no meta data
+    assert item_weight(6, 26, 4) == 8             # Osprey Navy Issue
+    assert item_weight(6, 358, 2) == 8            # Muninn
+    assert item_weight(6, 27, 1) == 8             # Raven
+    assert item_weight(7, 60, None) == 1 and item_weight(18, 100, None) == 0.5
+    assert item_weight(8, 85, None) == 0.001 and item_weight(32, 1, None) == 1
+
+
+def test_price_cap():
+    from moonbot.event import price_cap
+    assert price_cap(1_000) == 251_000 and price_cap(10_000_000) == 15_000_000

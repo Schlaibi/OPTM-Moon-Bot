@@ -275,3 +275,27 @@ def draw(tickets: list[Ticket], prizes: list[str], seed: str,
         result.append((prize, winner))
         pool = [t for t in pool if t.player_id != winner]
     return result
+
+
+# ---------------------------------------------------------------- market (phase 3)
+
+SMALL_HULL_GROUPS = {25, 324, 420, 541, 830, 831, 834, 893, 1022, 1283, 1305, 1527, 1534}
+T1_CRUISER_GROUPS = {26, 419, 1201}
+SPECIAL_META_GROUPS = {2, 3, 4}  # Tech II, Storyline, Faction
+CAT_SHIP, CAT_MODULE, CAT_CHARGE, CAT_DRONE = 6, 7, 8, 18
+
+
+def item_weight(category_id: int, group_id: int, meta_group_id: int | None) -> float:
+    """Points per unit sold/listed: module 1, drone 0.5, ammo 1 per 1,000, hulls 3/5/8."""
+    if category_id == CAT_SHIP:
+        if group_id in SMALL_HULL_GROUPS:
+            return 3
+        if group_id in T1_CRUISER_GROUPS and meta_group_id not in SPECIAL_META_GROUPS:
+            return 5
+        return 8
+    return {CAT_DRONE: 0.5, CAT_CHARGE: 0.001}.get(category_id, 1)
+
+
+def price_cap(jita: float) -> float:
+    """Highest price that still counts: Jita sell + 50%, or + 250k ISK for cheap items."""
+    return max(jita * 1.5, jita + 250_000)
