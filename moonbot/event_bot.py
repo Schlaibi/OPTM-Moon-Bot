@@ -290,6 +290,8 @@ def build_event_commands(m: EventManager) -> app_commands.Group:
             async with m.bot.lock:
                 if m.store.standings_frozen():
                     await m.post()
+                    done = ("Standings are frozen (the event window has ended), so nothing was "
+                            "recomputed. To start over, set a new window with /event window.")
                 else:
                     await m.refresh(_now(), allow_freeze=False)
         except Exception as e:
